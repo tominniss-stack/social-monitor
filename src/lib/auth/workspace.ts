@@ -41,7 +41,10 @@ export function roleSatisfies(role: WorkspaceRole, minRole: WorkspaceRole): bool
 }
 
 function isDevIdentity(user: AuthContext): boolean {
-  if (user.provider === 'dev') return true;
+  // "none" = auth delegated entirely to the edge (Cloudflare Access); anyone who
+  // reaches the app is treated as ADMIN of the default workspace unless a
+  // Membership row for their email says otherwise.
+  if (user.provider === 'dev' || user.provider === 'none') return true;
   const devEmail = process.env.DEV_USER_EMAIL ?? 'dev@localhost';
   return process.env.NODE_ENV !== 'production' && user.email.toLowerCase() === devEmail.toLowerCase();
 }

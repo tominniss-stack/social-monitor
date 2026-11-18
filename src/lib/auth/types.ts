@@ -11,7 +11,7 @@ export interface AuthContext {
   name?: string;
   /** IdP / Access groups — used for role mapping later. */
   groups?: string[];
-  provider: 'cloudflare-access' | 'dev' | 'authjs';
+  provider: 'cloudflare-access' | 'dev' | 'authjs' | 'none';
   expiresAt?: Date;
 }
 

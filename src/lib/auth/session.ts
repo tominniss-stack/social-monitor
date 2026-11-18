@@ -15,7 +15,7 @@ export class UnauthenticatedError extends Error {
   }
 }
 
-const PROVIDERS: ReadonlyArray<AuthContext['provider']> = ['cloudflare-access', 'dev', 'authjs'];
+const PROVIDERS: ReadonlyArray<AuthContext['provider']> = ['cloudflare-access', 'dev', 'authjs', 'none'];
 
 function toProvider(value: string | null): AuthContext['provider'] {
   return (PROVIDERS as ReadonlyArray<string>).includes(value ?? '')

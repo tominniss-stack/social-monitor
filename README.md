@@ -93,7 +93,13 @@ Identity is provided at the edge by **Cloudflare Access (Zero Trust)** and indep
 4. On success the middleware strips any client-supplied `x-user-*` headers and sets verified `x-user-email` / `x-user-name` / `x-user-groups`. Route handlers read these via `getCurrentUser()` / `requireUser()` in `src/lib/auth/session.ts`.
 5. Client code uses `apiFetch()` (`src/lib/api-client.ts`) which reloads the page when an Access session has expired (opaque redirect / 401 / non-JSON response).
 
-The app **fails closed**: in production it refuses to boot if `AUTH_PROVIDER=dev`, if `AUTH_PROVIDER` is unknown, or if `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` are missing.
+In production the app refuses to boot if `AUTH_PROVIDER=dev`, if `AUTH_PROVIDER` is unknown, or if `AUTH_PROVIDER=cloudflare-access` is set explicitly without `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD`.
+
+### Edge-only mode (`AUTH_PROVIDER=none`)
+
+If `AUTH_PROVIDER` is unset in production **and** `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` are not set, the app runs with `AUTH_PROVIDER=none`: it does no JWT checking and lets every request in. Cloudflare Access at the edge is then the only login check. Each request is labelled with the `Cf-Access-Authenticated-User-Email` header if Cloudflare sends it, otherwise with `NONE_USER_EMAIL` (default `admin@localhost`). That user is `ADMIN` of the default workspace unless a `Membership` row says otherwise.
+
+> ⚠️ This is only safe when the origin has **no public ingress** (Cloudflare Tunnel). Anyone who can reach the origin directly gets full admin access, and the email header is not verified. To turn in-app checking back on, set `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`.
 
 ### Cloudflare-side checklist
 
@@ -112,7 +118,8 @@ The app **fails closed**: in production it refuses to boot if `AUTH_PROVIDER=dev
 
 | Variable | Purpose |
 |---|---|
-| `AUTH_PROVIDER` | `cloudflare-access` (default in production) or `dev` (default otherwise; refused in production) |
+| `AUTH_PROVIDER` | `cloudflare-access`, `none` or `dev`. Unset → production uses `cloudflare-access` if CF vars are set, else `none`; non-production uses `dev` (refused in production) |
+| `NONE_USER_EMAIL` | Fallback identity for `none` when Cloudflare sends no email header (default `admin@localhost`) |
 | `CF_ACCESS_TEAM_DOMAIN` | e.g. `your-team.cloudflareaccess.com` |
 | `CF_ACCESS_AUD` | Access application audience tag |
 | `DEV_USER_EMAIL` | Identity used by the `dev` provider (default `dev@localhost`) |
