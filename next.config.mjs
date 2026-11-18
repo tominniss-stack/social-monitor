@@ -27,6 +27,8 @@ const securityHeaders = [
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Standalone output lets the Docker image ship only the minimal server bundle (no full node_modules).
+  output: 'standalone',
   async headers() {
     return [
       {
