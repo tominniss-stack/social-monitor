@@ -5,6 +5,10 @@ on:
     branches: ['**']
   pull_request:
 
+# The jobs only read the code; the token gets nothing more.
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Lint, typecheck, verify & build

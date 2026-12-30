@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import { Platform } from '@prisma/client';
 import { decryptSecret, isEncryptedSecret } from '@/lib/crypto';
 import { classifyLookupError, type ExistenceResult } from '@/lib/reconcile-policy';
+import { COOLDOWN_THRESHOLD_PERCENT, MetaGraphError, MetaRateLimitCooldownError } from './meta-errors';
+
+export { MetaGraphError, MetaRateLimitCooldownError, isAmbiguousNetworkError } from './meta-errors';
 
 /**
  * Default Graph API version. v21.0 is removed by Meta on 2027-01-21; calls to a
@@ -68,35 +71,9 @@ export interface RateLimitStatus {
   updatedAt: number;
 }
 
-/** Graph API error envelope: `{ error: { message, type, code, error_subcode, fbtrace_id } }`. */
-export class MetaGraphError extends Error {
-  constructor(
-    message: string,
-    public readonly status: number,
-    public readonly code?: number,
-    public readonly type?: string,
-    public readonly subcode?: number
-  ) {
-    super(message);
-    this.name = 'MetaGraphError';
-  }
+/** Per-attempt limit for one Graph API call; without it a stalled connection hangs the request. */
+const GRAPH_REQUEST_TIMEOUT_MS = 15_000;
 
-  /** True when Meta says the object is gone (or invisible to this token: same error, see reconcile-policy). */
-  get looksMissing(): boolean {
-    return classifyLookupError(this) === 'missing';
-  }
-}
-
-export class MetaRateLimitCooldownError extends Error {
-  constructor(public readonly cooldownUntil: number) {
-    super(
-      `Meta Graph API calls paused until ${new Date(cooldownUntil).toISOString()} (rate-limit budget ≥ ${COOLDOWN_THRESHOLD_PERCENT}%).`
-    );
-    this.name = 'MetaRateLimitCooldownError';
-  }
-}
-
-const COOLDOWN_THRESHOLD_PERCENT = 90;
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_SINGLE_WAIT_MS = 30_000;
 /** Longest we'll block a caller waiting for a cooldown to expire before throwing. */
@@ -208,7 +185,13 @@ class MetaGraphService {
     options: RequestInit = {},
     retries = 3,
     delayMs = 600,
-    account?: AccountTokenSource | null
+    account?: AccountTokenSource | null,
+    /**
+     * For requests that must not run twice (publishing a reply): retry only a 429,
+     * which Meta sends before doing anything. A timeout, network error or 5xx is
+     * ambiguous (the reply may be live), so it is thrown to the caller instead.
+     */
+    nonIdempotent = false
   ): Promise<T> {
     if (this.isMockMode()) {
       // In dev/demo mode without live Meta credentials, gracefully return simulated payload
@@ -230,14 +213,18 @@ class MetaGraphService {
 
     for (let attempt = 1; attempt <= retries; attempt++) {
       try {
-        const response = await fetch(url, { ...options, headers });
+        const response = await fetch(url, {
+          ...options,
+          headers,
+          signal: options.signal ?? AbortSignal.timeout(GRAPH_REQUEST_TIMEOUT_MS),
+        });
 
         this.parseRateLimitHeaders(
           response.headers.get('x-business-use-case-usage'),
           response.headers.get('x-app-usage')
         );
 
-        if (response.status === 429 || response.status === 503) {
+        if (response.status === 429 || (response.status === 503 && !nonIdempotent)) {
           const waitTime = this.retryAfterMs(response.headers.get('retry-after')) ?? this.backoffMs(delayMs, attempt);
           console.warn(
             `[MetaGraphService] ${response.status} from Graph API (attempt ${attempt}/${retries}); waiting ${waitTime}ms.`
@@ -260,6 +247,7 @@ class MetaGraphService {
         if (err instanceof MetaGraphError && err.status >= 400 && err.status < 500 && err.status !== 429) {
           throw err;
         }
+        if (nonIdempotent) throw err;
         if (attempt === retries) throw err;
         await sleep(this.backoffMs(delayMs, attempt));
       }
@@ -699,7 +687,8 @@ class MetaGraphService {
       },
       3,
       600,
-      account
+      account,
+      true // a resend after an unclear failure could post the reply twice
     );
 
     return {

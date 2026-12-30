@@ -20,6 +20,7 @@ const state = {
   graphUsage: 0, // percent reported in x-app-usage
   canary: 'ok', // ok | fail  — account self-lookup used by reconcile
   missingIds: [], // comment ids that the batch lookup reports as gone
+  replyStatus: 200, // 200 | 500 — answer to publishing a reply (500 = Meta outage after the fact)
 };
 
 function lookupResult(id) {
@@ -145,6 +146,7 @@ const server = http.createServer((req, res) => {
 
       if (req.method === 'DELETE') return send(res, 200, { success: true }, usageHeader);
       if (req.method === 'POST' && (parts[1] === 'comments' || parts[1] === 'replies')) {
+        if (state.replyStatus === 500) return graphError(res, 500, 2, null, 'An unexpected error has occurred. Please retry your request later.', 'OAuthException');
         return send(res, 200, { id: `graph_reply_${Date.now()}` }, usageHeader);
       }
       if (req.method === 'POST') return send(res, 200, { success: true }, usageHeader);

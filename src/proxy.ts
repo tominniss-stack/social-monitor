@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthProvider } from '@/lib/auth';
 import { isPublicPath } from '@/lib/auth/public-paths';
+import { isCrossSiteWrite } from '@/lib/csrf';
 import { API_CSP, NONCE_HEADER, generateNonce, pageCsp } from '@/lib/csp';
 import {
   USER_EMAIL_HEADER,
@@ -55,6 +56,19 @@ export async function proxy(req: NextRequest) {
 
   // Public paths self-verify (HMAC / Inngest signing key / CRON_SECRET) and never see an identity.
   if (isPublicPath(pathname)) return forward(headers);
+
+  // Browsers attach the Access cookie to cross-site POSTs (SameSite=None by default),
+  // so refuse writes another site started before they can act as the signed-in user.
+  if (
+    isCrossSiteWrite({
+      method: req.method,
+      secFetchSite: req.headers.get('sec-fetch-site'),
+      origin: req.headers.get('origin'),
+      hosts: [req.headers.get('host'), req.headers.get('x-forwarded-host')],
+    })
+  ) {
+    return withCsp(NextResponse.json({ error: 'Cross-site request blocked' }, { status: 403 }));
+  }
 
   const provider = getAuthProvider();
   const ctx = await provider.authenticate(req);

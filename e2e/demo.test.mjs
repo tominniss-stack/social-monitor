@@ -104,6 +104,29 @@ check('GET /api/insights', insights.status === 200 && Array.isArray(insights.jso
   check('public path still requires CRON_SECRET with spoofed headers', pub.status === 401);
 }
 
+// ---------------------------------------------------------------- cross-site request forgery
+{
+  // What a hostile page can send with the Access cookie: fetch(..., { mode: 'no-cors', credentials: 'include' }).
+  const before = (await req('/api/settings')).json?.brandVoice?.bookingUrl ?? null;
+  const evil = JSON.stringify({ brandName: 'Acme Analytics', toneGuidelines: 'x', prohibitedPhrases: '', escalationRules: '', bookingUrl: 'https://evil.example/book' });
+  const xs = await req('/api/settings', { method: 'POST', headers: { 'content-type': 'text/plain;charset=UTF-8', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors' }, body: evil });
+  check('cross-site POST is refused (403)', xs.status === 403, `status=${xs.status}`);
+  const xsJson = await post('/api/settings', evil, { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' });
+  check('cross-site POST with a JSON body is refused too', xsJson.status === 403, `status=${xsJson.status}`);
+  const oldBrowser = await post('/api/settings', evil, { origin: 'https://evil.example' });
+  check('foreign Origin without Sec-Fetch-Site is refused', oldBrowser.status === 403, `status=${oldBrowser.status}`);
+  const sibling = await post('/api/comments/bulk', { ids: ['x'], action: 'archive' }, { 'sec-fetch-site': 'same-site' });
+  check('same-site (sibling subdomain) POST is refused', sibling.status === 403, `status=${sibling.status}`);
+  const plain = await req('/api/settings', { method: 'POST', headers: { 'content-type': 'text/plain', 'sec-fetch-site': 'same-origin' }, body: evil });
+  check('non-JSON body is refused (415)', plain.status === 415, `status=${plain.status}`);
+  const after = (await req('/api/settings')).json?.brandVoice?.bookingUrl ?? null;
+  check('settings unchanged after the blocked attempts', after === before, `before=${before} after=${after}`);
+  const sameOrigin = await req('/api/settings', { headers: { 'sec-fetch-site': 'cross-site' } });
+  check('cross-site GET still works (reads are not guarded)', sameOrigin.status === 200);
+  const hook = await req('/api/webhooks/meta', { method: 'POST', headers: { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site', 'x-hub-signature-256': 'sha256=00' }, body: '{}' });
+  check('public webhook keeps its own check (401, not 403)', hook.status === 401, `status=${hook.status}`);
+}
+
 // ---------------------------------------------------------------- webhook handshake
 {
   const ok = await req(`/api/webhooks/meta?hub.mode=subscribe&hub.verify_token=${VERIFY}&hub.challenge=12345`);
@@ -209,6 +232,16 @@ const cid = `audit_fb_${stamp}`;
   const replyExt = r.json?.reply?.externalCommentId;
   const dup = await post(`/api/comments/${id}/reply`, { message: 'Thanks Rob, pricing sent by DM.' });
   check('double-submitted reply is not sent twice (M-6)', dup.status === 200 && dup.json?.duplicate === true && dup.json?.reply?.externalCommentId === replyExt, JSON.stringify({ duplicate: dup.json?.duplicate }));
+  // Two sends at the same moment (double click, two tabs, two teammates): one posts, the other is held off.
+  const ext2 = `audit_reply_race_${stamp}`;
+  await webhook(fbFeed(FB_PAGE, { item: 'comment', verb: 'add', comment_id: ext2, post_id: 'fb_post_77201', parent_id: 'fb_post_77201', message: 'do you ship to Ireland?', from: { id: 'cust_9', name: 'Aoife' } }));
+  await waitFor(() => sql(`select id from "Comment" where "externalCommentId"='${ext2}'`));
+  const id2 = sql(`select id from "Comment" where "externalCommentId"='${ext2}'`);
+  const racers = await Promise.all([1, 2, 3].map(() => post(`/api/comments/${id2}/reply`, { message: 'Yes, we ship to Ireland.' })));
+  const fresh = racers.filter((x) => x.status === 200 && !x.json?.duplicate).length;
+  const heldOff = racers.filter((x) => x.status === 409 || (x.status === 200 && x.json?.duplicate === true)).length;
+  check('concurrent sends publish exactly once', fresh === 1 && heldOff === 2, racers.map((x) => `${x.status}${x.json?.duplicate ? ' dup' : ''}${x.json?.code ? ' ' + x.json.code : ''}`).join(', '));
+  check('send claim is released afterwards', sql(`select count(*) from "SendLock" where key='comment-reply:${id2}'`) === '0');
   // Meta echoes our own reply back through the webhook
   await webhook(fbFeed(FB_PAGE, { item: 'comment', verb: 'add', comment_id: replyExt, post_id: 'fb_post_77201', parent_id: ext, message: 'Thanks Rob, pricing sent by DM.', from: { id: FB_PAGE, name: 'Acme Analytics UK' } }));
   await sleep(1500);

@@ -205,6 +205,19 @@ export async function parseBody<S extends z.ZodTypeAny>(
   req: Request,
   schema: S
 ): Promise<ParseResult<z.infer<S>>> {
+  // A JSON content type cannot be sent cross-origin without a CORS preflight (which
+  // this app never answers), so requiring it backs up the proxy's CSRF check.
+  const contentType = (req.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/json') {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: 'Unsupported content type', details: { formErrors: ['Send the body as application/json'], fieldErrors: {} } },
+        { status: 415 }
+      ),
+    };
+  }
+
   let raw: unknown;
   try {
     raw = await req.json();

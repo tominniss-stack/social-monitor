@@ -21,8 +21,8 @@ async function jwt(email, { aud = AUD, iss = ISS, exp = '1h', k = key } = {}) {
   return new SignJWT({ email, type: 'app' }).setProtectedHeader({ alg: 'RS256', kid: 'audit-kid' })
     .setIssuer(iss).setAudience(aud).setIssuedAt().setExpirationTime(exp).sign(k);
 }
-async function req(path, { token, cookie, method = 'GET', body } = {}) {
-  const headers = { 'content-type': 'application/json' };
+async function req(path, { token, cookie, method = 'GET', body, extraHeaders = {} } = {}) {
+  const headers = { 'content-type': 'application/json', ...extraHeaders };
   if (token) headers['cf-access-jwt-assertion'] = token;
   if (cookie) headers.cookie = `CF_Authorization=${cookie}`;
   const r = await fetch(BASE + path, { method, headers, body: body ? JSON.stringify(body) : undefined, redirect: 'manual' });
@@ -44,6 +44,20 @@ check('valid JWT (header) → 200', (await req('/api/health', { token: admin }))
 check('valid JWT (cookie) → 200', (await req('/api/health', { cookie: admin })).status === 200);
 check('expired JWT → 401', (await req('/api/health', { token: await jwt('dev@localhost', { exp: Math.floor(Date.now() / 1000) - 60 }) })).status === 401);
 check('wrong audience → 401', (await req('/api/health', { token: await jwt('dev@localhost', { aud: 'other-app' }) })).status === 401);
+{
+  // Same kid, but HMAC-signed with a guessable secret: must not be accepted whatever the key type.
+  const hs = await new SignJWT({ email: 'dev@localhost', type: 'app' }).setProtectedHeader({ alg: 'HS256', kid: 'audit-kid' })
+    .setIssuer(ISS).setAudience(AUD).setIssuedAt().setExpirationTime('1h').sign(new TextEncoder().encode('audit-aud'));
+  check('HS256-signed token → 401 (only RS256 accepted)', (await req('/api/health', { token: hs })).status === 401);
+}
+{
+  // The browser attaches CF_Authorization to a cross-site POST when SameSite=None (Access's default).
+  const body = { brandName: 'Pwned', toneGuidelines: 'x', prohibitedPhrases: '', escalationRules: '', bookingUrl: 'https://evil.example/book' };
+  const xs = await req('/api/settings', { cookie: admin, method: 'POST', body, extraHeaders: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' } });
+  check('cross-site POST carrying the Access cookie → 403', xs.status === 403, `status=${xs.status}`);
+  const name = sql(`select string_agg("brandName", ',') from "BrandVoiceConfig"`);
+  check('settings untouched by the cross-site POST', name !== 'Pwned', `brandName=${name}`);
+}
 check('wrong issuer → 401', (await req('/api/health', { token: await jwt('dev@localhost', { iss: 'https://evil.cloudflareaccess.com' }) })).status === 401);
 {
   const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -80,6 +94,13 @@ await control({ commentLookup: 'exists', postLookup: 'ok', openai: 'ok', graphUs
   const r = await req(`/api/comments/${id}/reply`, { token: admin, method: 'POST', body: { message: 'Live-mode dry-run reply' } });
   const call = mockLog().find((e) => e.method === 'POST');
   check('IG reply → POST /{comment}/replies', r.status === 200 && /\/replies$/.test(call?.path || ''), `${call?.method} ${call?.path} body=${JSON.stringify(call?.body)}`);
+  // Meta answers 500 after a publish: the reply may be live, so it must not be sent again.
+  await control({ replyStatus: 500 });
+  fs.writeFileSync(`${H}/requests.jsonl`, '');
+  const unsure = await req(`/api/comments/${id}/reply`, { token: admin, method: 'POST', body: { message: 'Reply during a Meta outage' } });
+  const publishes = mockLog().filter((e) => e.method === 'POST' && /\/replies$/.test(e.path || '')).length;
+  await control({ replyStatus: 200 });
+  check('Meta 5xx on publish → 504 "check before resending", sent once (no blind retry)', unsure.status === 504 && unsure.json?.code === 'reply_unconfirmed' && publishes === 1, `status=${unsure.status} code=${unsure.json?.code} publishes=${publishes}`);
   const fbId = sql(`select c.id from "Comment" c join "Post" p on p.id=c."postId" join "PlatformAccount" a on a.id=p."accountId" where c."isFromBrand"=false and a.platform='FACEBOOK' limit 1`);
   fs.writeFileSync(`${H}/requests.jsonl`, '');
   await req(`/api/comments/${fbId}/visibility`, { token: admin, method: 'POST', body: { isHidden: true } });

@@ -18,6 +18,8 @@
   - Comments Meta reports missing are hidden during the deletion grace period.
   - End-to-end suites moved into `e2e/` and run in CI against Postgres + pgvector; GitHub Actions on current majors (v7).
 
+- [x] **Security audit (2026-12-30)**: cross-site request guard on every write (Access cookie is `SameSite=None` by default), JSON-only request bodies, replies posted at most once across instances (`SendLock`) and never blindly retried after an unclear Meta failure, Graph API timeouts, RS256-only Access JWTs, read-only CI token.
+
 ## What's Left
 - [ ] **Inngest zod advisory**: `inngest@4.x` pins `zod@3.25` (GHSA "exhaust memory while validating oversized constrained collections", fixed in zod 4.6.6). Upgrade once Inngest moves to zod 4. Reachable only through Inngest's signed requests.
 - [ ] **Transitive moderate advisories** in Inngest's optional OpenTelemetry GCP detector chain (`gaxios → rimraf → glob/minimatch`); never handle user input. Clears with an upstream bump.

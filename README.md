@@ -141,7 +141,7 @@ docker run -p 3005:3005 --env-file .env.production social-monitor
 |---|---|
 | `npm run lint` | ESLint 9 flat config (`eslint.config.mjs`, `eslint-config-next`) |
 | `npx tsc --noEmit` | Types (run `npx next typegen` first on a fresh checkout) |
-| `npm run verify:webhooks` / `verify:pii` / `verify:logic` | Pure unit checks: webhook parsing, PII redaction, and the decision rules (reconcile safety, re-triage, follow-ups, classifier, links, signed headers, CSP) |
+| `npm run verify:webhooks` / `verify:pii` / `verify:logic` | Pure unit checks: webhook parsing, PII redaction, and the decision rules (reconcile safety, re-triage, follow-ups, classifier, links, signed headers, CSP, cross-site guard, reply retry policy) |
 | `bash e2e/run.sh` | End-to-end against the production build and a throwaway Postgres: startup refusal check, demo-mode suite (`AUTH_PROVIDER=none`), live-mode suite (real Cloudflare JWT verification; Meta Graph, OpenAI and the Access JWKS served by `e2e/mock-server.cjs`) |
 
 `e2e/run.sh` needs `npm run build` first and a `DATABASE_URL` it may reset, for example:
@@ -172,6 +172,10 @@ In production the app refuses to boot if `AUTH_PROVIDER=dev`, if `AUTH_PROVIDER`
 ### Content-Security-Policy
 
 `src/proxy.ts` sets the CSP per request (`src/lib/csp.ts`). Pages get `script-src 'self' 'nonce-<random>' 'strict-dynamic'`: Next.js stamps the nonce on its own scripts and the root layout puts it on the inline theme script, so no inline script without the nonce can run. Styles still allow `'unsafe-inline'` (React `style` attributes can't carry a nonce). API responses get `default-src 'none'`. Nonces need a request, so every page renders on demand (`ƒ` in the build output); for an internal dashboard behind Access that costs nothing noticeable. The other security headers (HSTS, `X-Frame-Options`, …) stay in `next.config.mjs`.
+
+### Cross-site requests (CSRF)
+
+Cloudflare Access sets its `CF_Authorization` cookie with `SameSite=None` by default, so a browser attaches it to requests that other websites start. The proxy therefore refuses any `POST`/`PUT`/`PATCH`/`DELETE` that the browser marks as cross-site (`Sec-Fetch-Site` other than `same-origin`, or a foreign `Origin` from older browsers) with `403` before it authenticates (`src/lib/csrf.ts`). Request bodies must also be `application/json` (`415` otherwise), a content type no other site can send without a CORS preflight, which the app never answers. Reads are not affected, and the public machine endpoints (Meta webhook, Inngest, cron) keep their own signature checks. You can also set the Access application's cookie to `SameSite=Lax` as an extra layer.
 
 ### Edge-only mode (`AUTH_PROVIDER=none`)
 
@@ -268,6 +272,8 @@ When exceeded: triage falls through to the deterministic classifier (logged), to
 ## Background Queue (Inngest)
 
 The webhook route does not process comments inline. It validates, parses and then `inngest.send()`s one `comment/ingested` event per comment (a single fast HTTP call, well inside Meta's 3-second SLA). Each event carries an `id` derived from the comment, verb and body, so Meta's redeliveries are deduplicated by Inngest for 24 hours. The durable function `process-comment-event` (`src/lib/inngest/functions.ts`, 3 retries) runs the pipeline in `src/lib/workers/comment-pipeline.ts` and is served at `/api/inngest`.
+
+Replies sent from the inbox are posted at most once. A send takes a short claim on the comment (`SendLock`, `src/lib/send-lock.ts`), so a double click, a second tab or a teammate sending at the same moment gets `409` instead of a second public reply; an identical reply within 10 minutes returns the first one. Publishing is never retried after an unclear failure (timeout, dropped connection, Meta 5xx): the app answers `504` and asks the user to check the post first, because Meta may already have published it. Every Graph API call times out after 15 seconds.
 
 The pipeline is idempotent independently of the queue: a duplicate `add` is a no-op, `hide` / `unhide` only change visibility, and an `edited` event re-runs the AI but never overwrites a status, priority or category a person has set. A customer reply in a thread reopens the thread (the inbox lists thread roots), and a brand reply arriving from Meta never overwrites the attribution of a reply sent from this app.
 

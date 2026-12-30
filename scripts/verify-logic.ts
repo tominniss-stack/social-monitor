@@ -26,6 +26,8 @@ import { allowedLinksPrompt, brandCta } from '../src/lib/brand-links';
 import { toVerb } from '../src/lib/services/meta-webhook-parser';
 import { isFreshSignature, buildUserSigPayload } from '../src/lib/auth/header-sig';
 import { pageCsp, API_CSP } from '../src/lib/csp';
+import { isCrossSiteWrite } from '../src/lib/csrf';
+import { isAmbiguousNetworkError, MetaGraphError, MetaRateLimitCooldownError } from '../src/lib/services/meta-errors';
 
 let failures = 0;
 let passes = 0;
@@ -148,6 +150,33 @@ const prodCsp = pageCsp('abc123', false);
 check("production page CSP: nonce + strict-dynamic, no unsafe-inline/unsafe-eval scripts", /script-src 'self' 'nonce-abc123' 'strict-dynamic';/.test(prodCsp) && !/script-src[^;]*unsafe/.test(prodCsp), prodCsp);
 check("dev page CSP allows unsafe-eval (React dev tooling)", pageCsp('x', true).includes("'unsafe-eval'"));
 check("API CSP allows nothing", API_CSP.startsWith("default-src 'none'"));
+
+// ---------------------------------------------------------------------------
+console.log('Cross-site request guard (CSRF)');
+const host = ['desk.example.com', null];
+const csrf = (method: string, secFetchSite: string | null, origin: string | null, hosts = host) =>
+  isCrossSiteWrite({ method, secFetchSite, origin, hosts });
+check('cross-site POST is blocked', csrf('POST', 'cross-site', 'https://evil.example'));
+check('same-site (sibling subdomain) POST is blocked', csrf('POST', 'same-site', 'https://blog.example.com'));
+check('same-origin POST is allowed', !csrf('POST', 'same-origin', 'https://desk.example.com'));
+check('user-initiated (Sec-Fetch-Site: none) is allowed', !csrf('POST', 'none', null));
+check('cross-site GET is not a write', !csrf('GET', 'cross-site', 'https://evil.example'));
+check('DELETE is guarded too', csrf('DELETE', 'cross-site', null));
+check('no Sec-Fetch-Site: foreign Origin is blocked', csrf('POST', null, 'https://evil.example'));
+check('no Sec-Fetch-Site: matching Origin is allowed', !csrf('POST', null, 'https://desk.example.com'));
+check('no Sec-Fetch-Site: Origin matching X-Forwarded-Host is allowed', !csrf('POST', null, 'https://desk.example.com', ['app.internal:3005', 'desk.example.com']));
+check('Origin "null" is blocked', csrf('POST', null, 'null'));
+check('non-browser client (no Sec-Fetch-Site, no Origin) is left to auth', !csrf('POST', null, null));
+
+// ---------------------------------------------------------------------------
+console.log('Reply publishing: unclear failures are never retried blindly');
+const timeout = new Error('The operation was aborted due to timeout');
+timeout.name = 'TimeoutError';
+check('timeout is ambiguous', isAmbiguousNetworkError(timeout));
+check('dropped connection (fetch TypeError) is ambiguous', isAmbiguousNetworkError(new TypeError('fetch failed')));
+check('Meta 5xx is ambiguous', isAmbiguousNetworkError(new MetaGraphError('boom', 500)));
+check('Meta 4xx is a clear refusal', !isAmbiguousNetworkError(new MetaGraphError('bad token', 400)));
+check('local rate-limit cooldown is a clear refusal', !isAmbiguousNetworkError(new MetaRateLimitCooldownError(Date.now() + 1000)));
 
 // ---------------------------------------------------------------------------
 console.log('');

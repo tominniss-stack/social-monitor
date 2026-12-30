@@ -264,6 +264,14 @@ model BrandVoiceConfig {
 
 /// Fixed-window request counters for in-app rate limits, shared by every
 /// instance (serverless functions, replicas). Old windows are pruned lazily.
+/// Short-lived claim so only one request at a time performs an action that must not
+/// run twice, such as posting a reply (src/lib/send-lock.ts).
+model SendLock {
+  key       String   @id
+  owner     String
+  expiresAt DateTime @db.Timestamptz(3)
+}
+
 model RateLimitWindow {
   key         String
   windowStart DateTime

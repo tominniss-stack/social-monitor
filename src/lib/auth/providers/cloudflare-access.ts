@@ -42,6 +42,7 @@ export class CloudflareAccessProvider implements AuthProvider {
       const { payload } = await jwtVerify(token, this.jwks, {
         issuer: this.issuer,
         audience: this.audience,
+        algorithms: ['RS256'], // Cloudflare Access signs with RS256; accept nothing else
       });
       return this.toContext(payload);
     } catch {
