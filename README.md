@@ -217,7 +217,7 @@ To exercise the real Cloudflare provider locally, set `AUTH_PROVIDER=cloudflare-
 
 ### Workspaces & roles
 
-Authorisation is a `Membership` row joining the verified email to a `Workspace` with a role (`VIEWER` < `MANAGER` < `ADMIN`); there is no user/password table. `requireMembership(minRole)` (`src/lib/auth/workspace.ts`) gates every dashboard route and scopes data to the caller's workspace. The seed creates the `default` workspace (`Demo Agency`, with the fictional client brand Acme Analytics) with `DEV_USER_EMAIL` as `ADMIN`; in non-production the dev identity auto-resolves to that workspace even before seeding. Unknown emails receive `403 { error, code: "no_membership" }` and see a notice asking them to contact an admin; a role that is too low receives `code: "insufficient_role"`.
+Authorisation is a `Membership` row joining the verified email to a `Workspace` with a role (`VIEWER` < `MANAGER` < `ADMIN`); there is no user/password table. `requireMembership(minRole)` (`src/lib/auth/workspace.ts`) gates every dashboard route and scopes data to the caller's workspace. The seed creates the `default` workspace (`Fieldnote Coffee`, a fictional UK coffee roaster) with `DEV_USER_EMAIL` as `ADMIN`; in non-production the dev identity auto-resolves to that workspace even before seeding. Unknown emails receive `403 { error, code: "no_membership" }` and see a notice asking them to contact an admin; a role that is too low receives `code: "insufficient_role"`.
 
 | Role | Allowed |
 |---|---|

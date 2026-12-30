@@ -73,12 +73,12 @@ export async function POST(req: NextRequest) {
         accountId: acct.externalAccountId,
         externalPostId: simPostId(acct.externalAccountId, 'ad'),
         externalCommentId: `sim_ig_lead_${timestamp}`,
-        authorName: 'Amelia Watson',
-        authorUsername: 'amelia_ventures',
+        authorName: 'Leah Murphy',
+        authorUsername: 'leahmurphy.york',
         authorExternalId: `user_sim_${timestamp}`,
         body:
           customComment ||
-          'Hi there! What is the pricing structure for our agency with 25 client accounts? Looking to transition from Sprout Social this quarter.',
+          "We're opening a café in York in March. How much is wholesale, and could you quote for about 8kg a week?",
         verb: 'add',
         isPaidAd: true,
         publishedAt: new Date(),
@@ -95,11 +95,11 @@ export async function POST(req: NextRequest) {
         accountId: acct.externalAccountId,
         externalPostId: simPostId(acct.externalAccountId, 'organic'),
         externalCommentId: `sim_fb_question_${timestamp}`,
-        authorName: 'David H. Miller',
+        authorName: 'Graham Whitfield',
         authorExternalId: `user_fb_${timestamp}`,
         body:
           customComment ||
-          'Does your webhook pipeline support real-time Instagram Carousel album mentions and dark post syncing directly into Slack?',
+          'Is the house blend all right in an espresso machine, or is it really a filter coffee?',
         verb: 'add',
         isPaidAd: false,
         publishedAt: new Date(),
@@ -116,12 +116,12 @@ export async function POST(req: NextRequest) {
         accountId: acct.externalAccountId,
         externalPostId: simPostId(acct.externalAccountId, 'organic'),
         externalCommentId: `sim_ig_complaint_${timestamp}`,
-        authorName: 'Jessica Taylor',
-        authorUsername: 'jess_taylor_pr',
+        authorName: 'Aisha Rahman',
+        authorUsername: 'aisha.rahman',
         authorExternalId: `user_ig_${timestamp}`,
         body:
           customComment ||
-          'Your webhook ingestion dropped our ad comments for the last 3 hours and our team missed 4 urgent customer escalations! Fix this now.',
+          "Ordered on the 2nd and still nothing. The tracking hasn't moved in a week and it's a birthday present, so it's urgent now. Really disappointed.",
         verb: 'add',
         isPaidAd: false,
         publishedAt: new Date(),
@@ -165,7 +165,7 @@ export async function POST(req: NextRequest) {
         parentCommentId: targetComment.externalCommentId,
         authorName: targetAccount.name,
         authorExternalId: targetAccount.externalAccountId,
-        body: 'Thanks for reaching out! Just replying natively from the Instagram iPhone app to test bi-directional state sync.',
+        body: "Thanks for letting us know. We've sent you a DM so we can sort it out.",
         verb: 'add',
         publishedAt: new Date(),
       });

@@ -6,7 +6,7 @@
 - [x] **Phase 1 — Meta Community Intelligence**: Meta monitoring, comment/engagement collection and the core dashboard (`README.md`, `spec.md`, `antigravity_build_specification.md`).
 - [x] **Security audit & hardening (2026-10 → 2026-12-29)**: Edge↔Node HMAC-signed identity headers, fail-closed production auth, workspace scoping (IDOR fixes), token stripping, per-user rate limits, timing-safe verify token, prompt hardening, pinned GitHub Actions.
 - [x] **Full audit + fixes (2026-12-29)** — see `plans/audit-2026-12-29.md`: safe reconcile (canary, circuit breaker, grace period, Batch API), idempotent webhook pipeline, reply de-duplication, `appsecret_proof`, Graph API v26.0, brand links in drafts, dedicated `AUTH_INTERNAL_SECRET`, 403 handling, Prisma migrations, Vercel/Supabase support, Docker healthcheck.
-- [x] **Rename to Comment Desk (2026-12-30)**: UI, titles, docs; demo data uses the fictional client "Acme Analytics".
+- [x] **Rename to Comment Desk (2026-12-30)**: UI, titles, docs; demo data uses a fictional UK coffee roaster, "Fieldnote Coffee".
 - [x] **Platform upgrade (2026-12-30)**:
   - Next.js 14.2 → **16.5** (Turbopack, async request APIs) and React 18 → **19.3**; `middleware.ts` → `src/proxy.ts` (Node.js runtime).
   - ESLint 8 `next lint` → ESLint 9 flat config; React hooks v7 rules (theme provider rewritten with `useSyncExternalStore`).

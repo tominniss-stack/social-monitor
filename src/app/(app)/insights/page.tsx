@@ -24,7 +24,12 @@ export default function InsightsPage() {
       if (data.success) {
         setClusters(data.clusters);
         setTotalQuestions(data.totalQuestionsAnalysed || 0);
-        setTopTopic(data.topEmergingTopic || '');
+        // The API's topEmergingTopic is the newest cluster; show the one with the most comments.
+        const biggest = (data.clusters ?? []).reduce(
+          (best: any, c: any) => (!best || (c.commentCount ?? 0) > (best.commentCount ?? 0) ? c : best),
+          null
+        );
+        setTopTopic(biggest?.themeTitle || '');
       }
     } catch (err) {
       console.error('Failed to load insights:', err);

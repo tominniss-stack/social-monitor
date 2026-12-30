@@ -549,10 +549,10 @@ class MetaGraphService {
     const looksLikeSimulatedAd = /(^|_)ad(_|$)/i.test(externalPostId); // demo-only heuristic
     return {
       id: externalPostId,
-      caption: `Simulated post context for ${platform} ${externalPostId}. Discussion on social intelligence workflows.`,
+      caption: 'Test post created by the webhook simulator.',
       permalink: `https://${isFacebook ? 'facebook.com' : 'instagram.com'}/p/${externalPostId}`,
       mediaType: 'IMAGE',
-      mediaUrl: 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=600&auto=format&fit=crop&q=80',
+      mediaUrl: 'https://images.unsplash.com/photo-1509042239860-f550ce710b93?w=600&auto=format&fit=crop&q=80',
       isPaidAd: looksLikeSimulatedAd,
       effectiveStoryId: looksLikeSimulatedAd ? `${externalPostId}_story` : undefined,
       publishedAt: new Date(),
