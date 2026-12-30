@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { metaGraph } from '@/lib/services/meta-graph';
+import { metaGraph, MetaRateLimitCooldownError } from '@/lib/services/meta-graph';
 import { TriageStatus } from '@prisma/client';
 import { parseBody, bulkCommentsSchema, internalError } from '@/lib/validation';
 import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
+import { checkRateLimit } from '@/lib/rate-limit';
 import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
@@ -16,6 +17,8 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: NextRequest) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
+    const limited = checkRateLimit({ bucket: 'comment.bulk', key: user.email, limit: 10, windowMs: 60_000 });
+    if (limited) return limited;
     const parsed = await parseBody(req, bulkCommentsSchema);
     if (!parsed.ok) return parsed.response;
     const { ids, action } = parsed.data;
@@ -38,10 +41,10 @@ export async function POST(req: NextRequest) {
         const status = action === 'mark_answered' ? TriageStatus.ANSWERED : TriageStatus.IGNORED;
         const now = new Date();
 
-        // Ensure every target has a triage row so updateMany reaches all of them.
+        // Ensure every target has a triage row so the updates reach all of them.
         const existing = await prisma.commentTriage.findMany({
           where: { commentId: { in: scopedIds } },
-          select: { commentId: true },
+          select: { commentId: true, status: true, respondedAt: true },
         });
         const existingIds = new Set(existing.map((t) => t.commentId));
         const missing = scopedIds.filter((id) => !existingIds.has(id));
@@ -51,15 +54,38 @@ export async function POST(req: NextRequest) {
             skipDuplicates: true,
           });
         }
+        const current = new Map<string, { status: TriageStatus; respondedAt: Date | null }>(
+          existing.map((t) => [t.commentId, { status: t.status, respondedAt: t.respondedAt }])
+        );
+        for (const id of missing) current.set(id, { status: TriageStatus.UNREAD, respondedAt: null });
 
-        const result = await prisma.commentTriage.updateMany({
-          where: { commentId: { in: scopedIds } },
-          data:
-            status === TriageStatus.ANSWERED
-              ? { status, respondedAt: now, respondedBy: user.email }
-              : { status },
-        });
-        affected = result.count;
+        // L-3: skip rows already in the target status, never reset an existing respondedAt
+        // (TTFR), and log a TriageOverride per change like the single-comment route.
+        const toChange = scopedIds.filter((id) => current.get(id)?.status !== status);
+        if (toChange.length > 0) {
+          const firstAnswers = toChange.filter((id) => !current.get(id)?.respondedAt);
+          await prisma.$transaction([
+            prisma.commentTriage.updateMany({ where: { commentId: { in: toChange } }, data: { status } }),
+            ...(status === TriageStatus.ANSWERED && firstAnswers.length > 0
+              ? [
+                  prisma.commentTriage.updateMany({
+                    where: { commentId: { in: firstAnswers } },
+                    data: { respondedAt: now, respondedBy: user.email },
+                  }),
+                ]
+              : []),
+            prisma.triageOverride.createMany({
+              data: toChange.map((commentId) => ({
+                commentId,
+                field: 'status',
+                fromValue: current.get(commentId)?.status ?? TriageStatus.UNREAD,
+                toValue: status,
+                actorEmail: user.email,
+              })),
+            }),
+          ]);
+        }
+        affected = toChange.length;
       } else if (action === 'hide') {
         const hiddenIds: string[] = [];
         for (const c of comments) {
@@ -69,6 +95,11 @@ export async function POST(req: NextRequest) {
           } catch (err) {
             console.warn(`[Bulk] Failed to hide ${c.externalCommentId} on Meta:`, err);
             failed.push(c.id);
+            // A rate-limit cooldown will fail every remaining call; stop instead of hammering Meta.
+            if (err instanceof MetaRateLimitCooldownError) {
+              for (const rest of comments.slice(comments.indexOf(c) + 1)) failed.push(rest.id);
+              break;
+            }
           }
         }
         if (hiddenIds.length > 0) {

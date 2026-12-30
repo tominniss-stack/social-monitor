@@ -1,12 +1,17 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { waitUntil } from '@vercel/functions';
 import { prisma } from '@/lib/prisma';
 import { metaGraph } from '@/lib/services/meta-graph';
 import { processCommentEvent, WebhookCommentEvent } from '@/lib/workers/comment-pipeline';
 import { metaWebhookPayloadSchema } from '@/lib/validation';
 import { parseMetaWebhookPayload } from '@/lib/services/meta-webhook-parser';
-import { inngest, COMMENT_INGESTED_EVENT, isInngestLocalMode } from '@/lib/inngest/client';
+import { inngest, COMMENT_INGESTED_EVENT, isInngestLocalMode, getQueueMode, warnIfDirectMode } from '@/lib/inngest/client';
+import { DEFAULT_WORKSPACE_SLUG } from '@/lib/auth/workspace';
 
 export const dynamic = 'force-dynamic';
+// Direct (no-Inngest) mode runs triage after the response via waitUntil; give it room on serverless.
+export const maxDuration = 60;
 
 /**
  * GET: Handles Meta Hub Challenge Verification handshake.
@@ -23,7 +28,12 @@ export async function GET(req: NextRequest) {
     return new Response('Forbidden', { status: 403 });
   }
 
-  if (mode === 'subscribe' && token === configuredVerifyToken) {
+  const tokenMatches =
+    typeof token === 'string' &&
+    Buffer.byteLength(token, 'utf8') === Buffer.byteLength(configuredVerifyToken, 'utf8') &&
+    crypto.timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(configuredVerifyToken, 'utf8'));
+
+  if (mode === 'subscribe' && tokenMatches) {
     console.log('[Meta Webhook] Successfully verified hub challenge handshake.');
     return new Response(challenge || '', {
       status: 200,
@@ -49,9 +59,33 @@ interface DispatchResult {
   settled?: Promise<void>;
 }
 
+/**
+ * Inngest deduplicates events with the same `id` for 24h (H-1). Meta redelivers on
+ * timeouts, so identical deliveries collapse into one run; a genuine edit has a new
+ * body and therefore a new id.
+ */
+function eventId(ev: WebhookCommentEvent): string {
+  const bodyHash = crypto.createHash('sha256').update(ev.body).digest('hex').slice(0, 16);
+  return `${ev.platform}:${ev.externalCommentId}:${ev.verb}:${bodyHash}`;
+}
+
+function processDirectly(events: WebhookCommentEvent[]): Promise<void> {
+  return Promise.all(
+    events.map((ev) =>
+      processCommentEvent(ev).catch((e) => {
+        console.error(`[Meta Webhook] Direct processing error for ${ev.externalCommentId}:`, e);
+      })
+    )
+  ).then(() => undefined);
+}
+
 async function dispatchEvents(events: WebhookCommentEvent[]): Promise<DispatchResult> {
+  if (getQueueMode() === 'direct') {
+    warnIfDirectMode();
+    return { mode: 'direct', settled: processDirectly(events) };
+  }
   try {
-    await inngest.send(events.map((data) => ({ name: COMMENT_INGESTED_EVENT, data })));
+    await inngest.send(events.map((data) => ({ id: eventId(data), name: COMMENT_INGESTED_EVENT, data })));
     return { mode: 'queued' };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -64,14 +98,7 @@ async function dispatchEvents(events: WebhookCommentEvent[]): Promise<DispatchRe
       console.error(`[Meta Webhook] Inngest send failed (${reason}); falling back to direct processing.`);
     }
 
-    const settled = Promise.all(
-      events.map((ev) =>
-        processCommentEvent(ev).catch((e) => {
-          console.error(`[Meta Webhook] Direct processing error for ${ev.externalCommentId}:`, e);
-        })
-      )
-    ).then(() => undefined);
-    return { mode: 'direct', settled };
+    return { mode: 'direct', settled: processDirectly(events) };
   }
 }
 
@@ -84,10 +111,39 @@ async function dispatchEvents(events: WebhookCommentEvent[]): Promise<DispatchRe
  * (Inngest) batches it stays null — documented limitation; durable per-event
  * completion is tracked by Inngest itself.
  */
-async function recordWebhookHeartbeat(eventCount: number, dispatch: DispatchResult | null): Promise<void> {
+/** Workspaces owning the accounts in this delivery, so health is reported per tenant (L-12). */
+async function workspaceIdsFor(events: WebhookCommentEvent[]): Promise<string[]> {
+  const accountIds = Array.from(new Set(events.map((e) => e.accountId)));
+  if (accountIds.length === 0) return [];
+  const accounts = await prisma.platformAccount.findMany({
+    where: { externalAccountId: { in: accountIds } },
+    select: { workspaceId: true },
+  });
+  const ids = new Set<string>();
+  let needsDefault = false;
+  for (const a of accounts) {
+    if (a.workspaceId) ids.add(a.workspaceId);
+    else needsDefault = true;
+  }
+  if (needsDefault) {
+    const def = await prisma.workspace.findUnique({ where: { slug: DEFAULT_WORKSPACE_SLUG }, select: { id: true } });
+    if (def) ids.add(def.id);
+  }
+  return Array.from(ids);
+}
+
+async function recordWebhookHeartbeat(
+  events: WebhookCommentEvent[],
+  dispatch: DispatchResult | null
+): Promise<void> {
   try {
     const log = await prisma.webhookEventLog.create({
-      data: { source: 'meta', eventCount, processedAt: dispatch === null ? new Date() : null },
+      data: {
+        source: 'meta',
+        eventCount: events.length,
+        processedAt: dispatch === null ? new Date() : null,
+        workspaceIds: await workspaceIdsFor(events),
+      },
     });
     if (dispatch?.settled) {
       void dispatch.settled.then(() =>
@@ -142,7 +198,10 @@ export async function POST(req: NextRequest) {
     if (eventsToProcess.length > 0) {
       dispatch = await dispatchEvents(eventsToProcess);
     }
-    await recordWebhookHeartbeat(eventsToProcess.length, dispatch);
+    await recordWebhookHeartbeat(eventsToProcess, dispatch);
+    // Direct mode on serverless hosts (Vercel): keep the function alive until processing
+    // settles, after the 200 has been sent. No-op on Docker / long-lived Node servers.
+    if (dispatch?.settled) waitUntil(dispatch.settled);
 
     return NextResponse.json(
       {

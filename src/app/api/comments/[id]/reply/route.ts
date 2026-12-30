@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { metaGraph } from '@/lib/services/meta-graph';
-import { TriageStatus } from '@prisma/client';
+import { metaErrorResponse } from '@/lib/services/meta-error-response';
 import { parseBody, replySchema, internalError } from '@/lib/validation';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
 import { writeAudit } from '@/lib/audit';
+import { markThreadAnswered } from '@/lib/workers/thread-state';
 
 export const dynamic = 'force-dynamic';
+
+/** An identical reply to the same comment inside this window is treated as a retry, not a new reply (M-2). */
+const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 
 export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
   try {
@@ -16,8 +20,8 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     if (!parsed.ok) return parsed.response;
     const { message } = parsed.data; // already trimmed and length-checked
 
-    const comment = await prisma.comment.findUnique({
-      where: { id },
+    const comment = await prisma.comment.findFirst({
+      where: { id, post: { account: accountWorkspaceWhere(workspace) } },
       include: {
         post: {
           include: { account: true },
@@ -29,17 +33,41 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       return NextResponse.json({ error: 'Comment not found' }, { status: 404 });
     }
 
-    // Publish reply to Meta Graph API (or mock in demo)
-    const { externalReplyId } = await metaGraph.publishReply(
-      comment.externalCommentId,
-      comment.post.account.platform,
-      message,
-      comment.post.account
-    );
+    // Idempotency (M-2): a double-click, or a retry after a timeout whose reply did go
+    // out, must not post a second public reply.
+    const recentDuplicate = await prisma.comment.findFirst({
+      where: {
+        parentCommentId: comment.id,
+        isFromBrand: true,
+        body: message,
+        createdAt: { gte: new Date(Date.now() - DUPLICATE_WINDOW_MS) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (recentDuplicate) {
+      const triage = await prisma.commentTriage.findUnique({ where: { commentId: comment.id } });
+      return NextResponse.json({ success: true, duplicate: true, reply: recentDuplicate, triage });
+    }
 
-    // Create the brand reply record in DB
-    const brandReply = await prisma.comment.create({
-      data: {
+    // Publish reply to Meta Graph API (or mock in demo)
+    let externalReplyId: string;
+    try {
+      ({ externalReplyId } = await metaGraph.publishReply(
+        comment.externalCommentId,
+        comment.post.account.platform,
+        message,
+        comment.post.account
+      ));
+    } catch (err) {
+      const mapped = metaErrorResponse(err);
+      if (mapped) return mapped;
+      throw err;
+    }
+
+    // Upsert, not create: Meta's webhook echo of this reply may already have stored it.
+    const brandReply = await prisma.comment.upsert({
+      where: { externalCommentId: externalReplyId },
+      create: {
         postId: comment.postId,
         parentCommentId: comment.id,
         externalCommentId: externalReplyId,
@@ -50,25 +78,23 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
         isFromBrand: true,
         publishedAt: new Date(),
       },
+      update: { body: message },
     });
 
-    // Update parent comment triage status to ANSWERED
-    const updatedTriage = await prisma.commentTriage.upsert({
-      where: { commentId: comment.id },
-      create: {
-        commentId: comment.id,
-        status: TriageStatus.ANSWERED,
-        respondedAt: new Date(),
+    // The reply is live from here on; local bookkeeping must not turn it into an error.
+    let triage = null;
+    try {
+      await markThreadAnswered({
+        commentIds: [comment.id, comment.parentCommentId].filter((v): v is string => Boolean(v)),
+        threadRootId: comment.parentCommentId ?? comment.id,
         respondedBy: user.email,
-        aiDraftReply: message,
-      },
-      update: {
-        status: TriageStatus.ANSWERED,
-        respondedAt: new Date(),
-        respondedBy: user.email,
-        aiDraftReply: message,
-      },
-    });
+        mode: 'in_app',
+        draft: message,
+      });
+      triage = await prisma.commentTriage.findUnique({ where: { commentId: comment.id } });
+    } catch (bookkeepingErr) {
+      console.error('[Reply] Reply published but triage update failed:', bookkeepingErr);
+    }
 
     await writeAudit({
       workspaceId: workspace.id,
@@ -82,7 +108,7 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     return NextResponse.json({
       success: true,
       reply: brandReply,
-      triage: updatedTriage,
+      triage,
     });
   } catch (err) {
     return authErrorResponse(err) ?? internalError('API Reply Error', err);

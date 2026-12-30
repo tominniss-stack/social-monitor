@@ -2,9 +2,18 @@ import { prisma } from '@/lib/prisma';
 import { generateObject } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { z } from 'zod';
-import { Prisma, type CommentCategory } from '@prisma/client';
+import { Prisma, type CommentCategory, type Workspace } from '@prisma/client';
 import { redactPII } from '@/lib/pii';
 import { assertBudget, LlmBudgetExceededError } from '@/lib/llm-budget';
+import { clusterWorkspaceWhere, DEFAULT_WORKSPACE_SLUG } from '@/lib/auth/workspace';
+import {
+  activeEmbeddingModel,
+  DETERMINISTIC_EMBEDDING_MODEL,
+  embeddingModelId,
+  hasOpenAiKey,
+  openAiBaseUrl,
+  reasoningModelId,
+} from '@/lib/ai/models';
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -75,11 +84,13 @@ interface BriefDraft {
 const BriefsSchema = z.object({
   briefs: z
     .array(
+      // No string .min()/.max(): `minLength` is not supported by OpenAI strict structured
+      // outputs (the request is rejected). Lengths are checked after parsing instead.
       z.object({
         clusterIndex: z.number().int().min(0),
-        themeTitle: z.string().min(3),
-        summaryInsight: z.string().min(10),
-        suggestedContentAngle: z.string().min(10),
+        themeTitle: z.string(),
+        summaryInsight: z.string(),
+        suggestedContentAngle: z.string(),
         recommendedFormats: z.array(z.string()).min(1).max(5),
       })
     )
@@ -91,21 +102,21 @@ const BriefsSchema = z.object({
 // Public entry point
 // ---------------------------------------------------------------------------
 
-export async function generateContentClusters() {
+export async function generateContentClusters(workspace: Workspace) {
   const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
 
   // 1. Backfill embeddings for recent high-intent comments that lack one, so
   //    seeded/demo data participates on first run.
-  await backfillMissingEmbeddings(since);
+  await backfillMissingEmbeddings(since, workspace);
 
   // 2. Fetch candidates WITH their stored vectors (pgvector → text → number[]).
-  const candidates = await fetchCandidatesWithEmbeddings(since);
+  const candidates = await fetchCandidatesWithEmbeddings(since, workspace);
 
   if (candidates.length < MIN_CLUSTER_SIZE) {
     console.warn(
       `[ClusteringAgent] Only ${candidates.length} embedded high-intent comment(s) in the last ${LOOKBACK_DAYS} days; keeping existing briefs.`
     );
-    return existingClusters();
+    return existingClusters(workspace);
   }
 
   // 3. Cosine-similarity clustering over the real vectors.
@@ -113,7 +124,7 @@ export async function generateContentClusters() {
 
   if (clusters.length === 0) {
     console.warn('[ClusteringAgent] No cluster reached the minimum size; keeping existing briefs.');
-    return existingClusters();
+    return existingClusters(workspace);
   }
 
   const summaries = clusters.map((c, index) => summariseCluster(c, index));
@@ -126,20 +137,22 @@ export async function generateContentClusters() {
 
   if (briefs.length === 0) {
     console.warn('[ClusteringAgent] Brief synthesis produced nothing; keeping existing briefs.');
-    return existingClusters();
+    return existingClusters(workspace);
   }
 
-  // 5. Replace-per-run: wipe stale briefs and insert the fresh set atomically so
-  //    `/api/insights` never serves a mix of old and new.
+  // 5. Replace-per-run (scoped to this workspace): wipe stale briefs and insert
+  //    the fresh set atomically so `/api/insights` never serves a mix of old and new.
   const now = new Date();
   const created = await prisma.$transaction(async (tx) => {
-    await tx.contentCluster.deleteMany({});
+    // Workspace is required (L-15): an unscoped call used to delete every tenant's briefs.
+    await tx.contentCluster.deleteMany({ where: clusterWorkspaceWhere(workspace) });
     const rows = [];
     for (const brief of briefs) {
       const summary = summaries[brief.clusterIndex];
       rows.push(
         await tx.contentCluster.create({
           data: {
+            workspaceId: workspace.id,
             themeTitle: brief.themeTitle,
             summaryInsight: brief.summaryInsight,
             suggestedContentAngle: brief.suggestedContentAngle,
@@ -162,8 +175,12 @@ export async function generateContentClusters() {
   return created;
 }
 
-async function existingClusters() {
-  return prisma.contentCluster.findMany({ orderBy: { createdAt: 'desc' }, take: 6 });
+async function existingClusters(workspace: Workspace) {
+  return prisma.contentCluster.findMany({
+    where: clusterWorkspaceWhere(workspace),
+    orderBy: { createdAt: 'desc' },
+    take: 6,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -172,17 +189,27 @@ async function existingClusters() {
 
 const categoryList = () => Prisma.join([...HIGH_INTENT_CATEGORIES]);
 
-async function backfillMissingEmbeddings(since: Date): Promise<void> {
+function workspaceAccountFilterSql(workspace: Workspace): Prisma.Sql {
+  if (workspace.slug === DEFAULT_WORKSPACE_SLUG) {
+    return Prisma.sql`(a."workspaceId" = ${workspace.id} OR a."workspaceId" IS NULL)`;
+  }
+  return Prisma.sql`a."workspaceId" = ${workspace.id}`;
+}
+
+async function backfillMissingEmbeddings(since: Date, workspace: Workspace): Promise<void> {
+  const model = activeEmbeddingModel();
   try {
     const missing = await prisma.$queryRaw<Array<{ id: string; body: string; caption: string | null }>>(Prisma.sql`
       SELECT c.id, c.body, p.caption
       FROM "Comment" c
       JOIN "CommentTriage" t ON t."commentId" = c.id
       JOIN "Post" p ON p.id = c."postId"
+      JOIN "PlatformAccount" a ON a.id = p."accountId"
       WHERE c."publishedAt" >= ${since}
         AND c."isFromBrand" = false
         AND t.category::text IN (${categoryList()})
-        AND c.embedding IS NULL
+        AND (c.embedding IS NULL OR c."embeddingModel" IS DISTINCT FROM ${model})
+        AND ${workspaceAccountFilterSql(workspace)}
       ORDER BY c."publishedAt" DESC
       LIMIT ${MAX_BACKFILL}
     `);
@@ -197,7 +224,9 @@ async function backfillMissingEmbeddings(since: Date): Promise<void> {
   }
 }
 
-async function fetchCandidatesWithEmbeddings(since: Date): Promise<Candidate[]> {
+async function fetchCandidatesWithEmbeddings(since: Date, workspace: Workspace): Promise<Candidate[]> {
+  // Only compare vectors from the active model (H-6): mixing hash and API vectors is meaningless.
+  const model = activeEmbeddingModel();
   let rows: CandidateRow[] = [];
   try {
     rows = await prisma.$queryRaw<CandidateRow[]>(Prisma.sql`
@@ -208,10 +237,14 @@ async function fetchCandidatesWithEmbeddings(since: Date): Promise<Candidate[]> 
              t."topicTags"     AS "topicTags"
       FROM "Comment" c
       JOIN "CommentTriage" t ON t."commentId" = c.id
+      JOIN "Post" p ON p.id = c."postId"
+      JOIN "PlatformAccount" a ON a.id = p."accountId"
       WHERE c."publishedAt" >= ${since}
         AND c."isFromBrand" = false
         AND t.category::text IN (${categoryList()})
         AND c.embedding IS NOT NULL
+        AND c."embeddingModel" = ${model}
+        AND ${workspaceAccountFilterSql(workspace)}
       ORDER BY c."publishedAt" DESC
       LIMIT ${MAX_CANDIDATES}
     `);
@@ -413,13 +446,8 @@ function summariseCluster(cluster: CommentCluster, index: number): ClusterSummar
 // Brief synthesis — LLM
 // ---------------------------------------------------------------------------
 
-function hasOpenAIKey(): boolean {
-  const apiKey = process.env.OPENAI_API_KEY;
-  return Boolean(apiKey && apiKey.startsWith('sk-') && apiKey.length > 20);
-}
-
 async function synthesiseBriefsWithLLM(summaries: ClusterSummary[]): Promise<BriefDraft[]> {
-  if (!hasOpenAIKey()) return [];
+  if (!hasOpenAiKey()) return [];
 
   // PII redaction (SEC-10): only redacted bodies leave the system on this path.
   // No author names, usernames or external IDs are ever included.
@@ -455,7 +483,7 @@ Requirements:
     await assertBudget('clustering');
 
     const { object } = await generateObject({
-      model: openai('gpt-4o'),
+      model: openai(reasoningModelId()),
       schema: BriefsSchema,
       prompt,
     });
@@ -464,6 +492,9 @@ Requirements:
     const briefs: BriefDraft[] = [];
     for (const b of object.briefs) {
       if (b.clusterIndex < 0 || b.clusterIndex >= summaries.length || seen.has(b.clusterIndex)) continue;
+      if (b.themeTitle.trim().length < 3 || b.summaryInsight.trim().length < 10 || b.suggestedContentAngle.trim().length < 10) {
+        continue;
+      }
       seen.add(b.clusterIndex);
       briefs.push(b);
     }
@@ -472,7 +503,10 @@ Requirements:
     if (err instanceof LlmBudgetExceededError) {
       console.warn(`[ClusteringAgent] ${err.message} Using deterministic brief synthesis.`);
     } else {
-      console.warn('[ClusteringAgent] OpenAI synthesis failed, using deterministic brief synthesis:', err);
+      // Warn with the provider's message so a schema rejection or auth error is visible in logs.
+      console.warn(
+        `[ClusteringAgent] OpenAI brief synthesis failed (${err instanceof Error ? err.message : String(err)}); using deterministic brief synthesis.`
+      );
     }
     return [];
   }
@@ -547,59 +581,66 @@ export function synthesiseBriefsDeterministically(summaries: ClusterSummary[]): 
 // ---------------------------------------------------------------------------
 
 /**
- * Generates and updates pgvector embedding for a specific comment
+ * Generates and stores the pgvector embedding for a comment (H-6).
+ *
+ *  - API key configured → call the embeddings API. On any failure (non-2xx, network,
+ *    daily budget) the embedding is left NULL so a later backfill retries it; a
+ *    deterministic vector is never mixed into the API model's vector space.
+ *  - No API key (demo mode) → deterministic hashed bag-of-words vector.
+ * `embeddingModel` records which model produced the vector.
  */
 export async function updateCommentEmbedding(commentId: string, postCaption: string, commentBody: string) {
   try {
     const textToEmbed = `Post Context: ${postCaption}\nComment: ${commentBody}`;
-    const apiKey = process.env.OPENAI_API_KEY;
+    let vectorArray: number[] | null = null;
+    let model: string;
 
-    let vectorArray: number[] = [];
-
-    if (apiKey && apiKey.startsWith('sk-') && apiKey.length > 20) {
-      // Spend guard (D-20): over budget → deterministic fallback embedding below.
-      let withinBudget = true;
+    if (hasOpenAiKey()) {
+      model = embeddingModelId();
       try {
+        // Spend guard (D-20).
         await assertBudget('embedding');
       } catch (budgetErr) {
         if (budgetErr instanceof LlmBudgetExceededError) {
-          console.warn(`[ClusteringAgent] ${budgetErr.message} Using deterministic embedding.`);
-          withinBudget = false;
-        } else {
-          throw budgetErr;
+          console.warn(`[ClusteringAgent] ${budgetErr.message} Embedding for ${commentId} deferred to backfill.`);
+          return;
         }
+        throw budgetErr;
       }
 
-      if (withinBudget) {
-        // In production with OpenAI
-        const response = await fetch('https://api.openai.com/v1/embeddings', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: 'text-embedding-3-small',
-            input: textToEmbed,
-            dimensions: EMBEDDING_DIMENSIONS,
-          }),
-        });
-        if (response.ok) {
-          const json = await response.json();
-          vectorArray = json.data[0].embedding;
-        }
+      const response = await fetch(`${openAiBaseUrl()}/embeddings`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model, input: textToEmbed, dimensions: EMBEDDING_DIMENSIONS }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 200);
+        console.warn(
+          `[ClusteringAgent] Embeddings API returned ${response.status} for ${commentId}; left NULL for backfill. ${detail}`
+        );
+        return;
       }
-    }
-
-    if (vectorArray.length === 0) {
-      // Deterministic fallback embedding generation (1536 float elements)
+      const json = (await response.json()) as { data?: Array<{ embedding?: number[] }> };
+      const embedding = json.data?.[0]?.embedding;
+      if (!Array.isArray(embedding) || embedding.length !== EMBEDDING_DIMENSIONS) {
+        console.warn(`[ClusteringAgent] Embeddings API returned an unexpected vector for ${commentId}; left NULL.`);
+        return;
+      }
+      vectorArray = embedding;
+    } else {
+      model = DETERMINISTIC_EMBEDDING_MODEL;
       vectorArray = generateDeterministicEmbedding(textToEmbed);
     }
 
     const vectorString = `[${vectorArray.join(',')}]`;
     await prisma.$executeRawUnsafe(
-      `UPDATE "Comment" SET embedding = $1::vector WHERE id = $2`,
+      `UPDATE "Comment" SET embedding = $1::vector, "embeddingModel" = $2 WHERE id = $3`,
       vectorString,
+      model,
       commentId
     );
   } catch (err) {

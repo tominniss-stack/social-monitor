@@ -1,8 +1,18 @@
 import { prisma } from '@/lib/prisma';
 import { metaGraph } from '@/lib/services/meta-graph';
-import { triageComment, type TriageResult } from '@/lib/ai/triage-agent';
+import { triageComment } from '@/lib/ai/triage-agent';
 import { updateCommentEmbedding } from '@/lib/ai/clustering-agent';
-import { Platform, TriageStatus, PriorityLevel, CommentCategory, Sentiment } from '@prisma/client';
+import { findBrandVoiceForWorkspace, DEFAULT_BRAND_VOICE_ID, defaultBrandVoiceData } from '@/lib/brand-voice';
+import { Platform, TriageStatus, PriorityLevel, CommentCategory, Sentiment, type PlatformAccount, type Workspace } from '@prisma/client';
+import {
+  resolveInitialStatus,
+  planRetriage,
+  parentStatusAfterFollowUp,
+  higherPriority,
+} from './triage-policy';
+import { markThreadAnswered } from './thread-state';
+
+export { resolveInitialStatus } from './triage-policy';
 
 export interface WebhookCommentEvent {
   platform: Platform;
@@ -13,28 +23,49 @@ export interface WebhookCommentEvent {
   authorName: string;
   authorUsername?: string;
   authorExternalId: string;
+  /** Empty when the event carries no text (e.g. hide/unhide); never written over a stored body. */
   body: string;
-  verb: 'add' | 'edited' | 'remove' | 'hide';
+  verb: 'add' | 'edited' | 'remove' | 'hide' | 'unhide';
   publishedAt?: Date;
   isPaidAd?: boolean;
 }
+
+type AccountWithWorkspace = PlatformAccount & { workspace: Workspace | null };
+
+const HIGH_SIGNAL_CATEGORIES = new Set(['LEAD_ENQUIRY', 'PRODUCT_QUESTION', 'COMPLAINT_SUPPORT']);
+const THREAD_CONTEXT_REPLIES = 5;
 
 export async function processCommentEvent(event: WebhookCommentEvent) {
   console.log(`[Worker] Processing comment event: ${event.verb} on ${event.externalCommentId} (${event.platform})`);
 
   // 1. Handle Deletions (GDPR Compliance: immediately hard-delete from DB)
+  // Verify the owning PlatformAccount matches the event before deleting.
   if (event.verb === 'remove') {
     const existing = await prisma.comment.findUnique({
       where: { externalCommentId: event.externalCommentId },
+      include: {
+        post: {
+          select: { account: { select: { platform: true, externalAccountId: true } } },
+        },
+      },
     });
     if (existing) {
+      if (
+        existing.post.account.platform !== event.platform ||
+        existing.post.account.externalAccountId !== event.accountId
+      ) {
+        console.warn(
+          `[Worker - GDPR] Refusing remove for ${event.externalCommentId}: account mismatch (${event.platform}:${event.accountId}).`
+        );
+        return { status: 'account_mismatch' as const };
+      }
       // Prisma cascade deletes will also delete the associated CommentTriage
       await prisma.comment.delete({
         where: { id: existing.id },
       });
       console.log(`[Worker - GDPR] Successfully hard-deleted comment ${event.externalCommentId}`);
     }
-    return { status: 'deleted' };
+    return { status: 'deleted' as const };
   }
 
   // 2. Resolve the Platform Account by exact (platform, externalAccountId) match.
@@ -45,6 +76,7 @@ export async function processCommentEvent(event: WebhookCommentEvent) {
       platform: event.platform,
       externalAccountId: event.accountId,
     },
+    include: { workspace: true },
   });
 
   if (!account) {
@@ -54,15 +86,48 @@ export async function processCommentEvent(event: WebhookCommentEvent) {
     return { status: 'unknown_account' as const };
   }
 
-  // 3. Ensure Parent Post Exists in Database
+  const hasText = event.body.trim().length > 0;
+  const existing = await prisma.comment.findUnique({
+    where: { externalCommentId: event.externalCommentId },
+    include: { triage: true, post: { select: { accountId: true } } },
+  });
+
+  if (existing && existing.post.accountId !== account.id) {
+    console.warn(`[Worker] Refusing ${event.verb} for ${event.externalCommentId}: stored under a different account.`);
+    return { status: 'account_mismatch' as const };
+  }
+
+  // 3. Visibility-only events (H-2): never re-triage, never blank the stored body.
+  if (existing && (event.verb === 'hide' || event.verb === 'unhide')) {
+    await prisma.comment.update({
+      where: { id: existing.id },
+      data: {
+        isHidden: event.verb === 'hide',
+        ...(hasText && !existing.isFromBrand ? { body: event.body } : {}),
+      },
+    });
+    return { status: 'visibility_synced' as const, commentId: existing.id };
+  }
+
+  // 4. Redelivery (H-1): Meta delivers at least once. An `add` for a comment we have
+  //    already triaged is a duplicate; only a real text change on `edited` re-triages.
+  if (existing && (existing.triage || existing.isFromBrand)) {
+    const bodyChanged = hasText && event.body !== existing.body;
+    if (event.verb !== 'edited' || !bodyChanged) {
+      return { status: 'duplicate' as const, commentId: existing.id };
+    }
+  }
+
+  // 5. Ensure Parent Post Exists in Database (per-account token, M-4)
   let post = await prisma.post.findUnique({
     where: { externalPostId: event.externalPostId },
   });
 
   if (!post) {
-    const postDetails = await metaGraph.fetchPostDetails(event.externalPostId, event.platform);
-    post = await prisma.post.create({
-      data: {
+    const postDetails = await metaGraph.fetchPostDetails(event.externalPostId, event.platform, account);
+    post = await prisma.post.upsert({
+      where: { externalPostId: event.externalPostId },
+      create: {
         accountId: account.id,
         externalPostId: event.externalPostId,
         caption: postDetails.caption,
@@ -73,127 +138,90 @@ export async function processCommentEvent(event: WebhookCommentEvent) {
         effectiveStoryId: postDetails.effectiveStoryId,
         publishedAt: postDetails.publishedAt,
       },
+      update: {},
     });
   }
 
-  // 4. Check for Brand Self-Reply (Native App Sync) — external account ID match ONLY.
-  const isFromBrand = event.authorExternalId === account.externalAccountId;
+  if (post.accountId !== account.id) {
+    // Post ids are globally unique on Meta, so this only happens with bad or simulated input;
+    // never attach a comment to another account's (possibly another tenant's) post.
+    console.warn(`[Worker] Refusing ${event.externalCommentId}: post ${event.externalPostId} belongs to a different account.`);
+    return { status: 'account_mismatch' as const };
+  }
 
-  // Find parent internal comment ID if this is a reply to another comment
-  let internalParentCommentId: string | null = null;
+  // Parent comment (if this is a reply) and the thread root the inbox lists.
+  let parent: { id: string; parentCommentId: string | null } | null = null;
   if (event.parentCommentId) {
-    const parentComment = await prisma.comment.findUnique({
+    parent = await prisma.comment.findUnique({
       where: { externalCommentId: event.parentCommentId },
-      include: { triage: true },
+      select: { id: true, parentCommentId: true },
     });
-    if (parentComment) {
-      internalParentCommentId = parentComment.id;
-    }
+  }
+  const internalParentCommentId = parent?.id ?? null;
+  const threadRootId = parent ? parent.parentCommentId ?? parent.id : null;
+
+  // 6. Brand Self-Reply (Native App Sync, or Meta echoing a reply we published) — external account ID match ONLY.
+  if (event.authorExternalId === account.externalAccountId) {
+    return syncBrandReply(event, account, post.id, internalParentCommentId, threadRootId, hasText);
   }
 
-  if (isFromBrand) {
-    // Upsert the brand reply
-    const brandComment = await prisma.comment.upsert({
-      where: { externalCommentId: event.externalCommentId },
-      create: {
-        postId: post.id,
-        parentCommentId: internalParentCommentId,
-        externalCommentId: event.externalCommentId,
-        authorName: account.name,
-        authorUsername: account.handle,
-        authorExternalId: account.externalAccountId,
-        body: event.body,
-        isFromBrand: true,
-        publishedAt: event.publishedAt || new Date(),
-      },
-      update: {
-        body: event.body,
-      },
-    });
-
-    // If it is a reply to a customer comment, update parent thread to ANSWERED
-    if (internalParentCommentId) {
-      await prisma.commentTriage.updateMany({
-        where: { commentId: internalParentCommentId },
-        data: {
-          status: TriageStatus.ANSWERED,
-          respondedAt: new Date(),
-          respondedBy: 'Native App (Meta)',
+  // 7. Upsert Customer Comment (body only when the event carries text)
+  const comment = existing
+    ? await prisma.comment.update({
+        where: { id: existing.id },
+        data: { ...(hasText ? { body: event.body } : {}) },
+      })
+    : await prisma.comment.upsert({
+        where: { externalCommentId: event.externalCommentId },
+        create: {
+          postId: post.id,
+          parentCommentId: internalParentCommentId,
+          externalCommentId: event.externalCommentId,
+          authorName: event.authorName,
+          authorUsername: event.authorUsername,
+          authorExternalId: event.authorExternalId,
+          body: event.body,
+          isFromBrand: false,
+          isHidden: event.verb === 'hide',
+          publishedAt: event.publishedAt || new Date(),
         },
+        update: {},
       });
-      console.log(`[Worker - Native Sync] Marked parent comment ${internalParentCommentId} as ANSWERED.`);
-    }
 
-    return { status: 'brand_reply_synced', commentId: brandComment.id };
+  if (!comment.body.trim()) {
+    // e.g. a hide event for a comment we never saw: store it, but there is nothing to classify.
+    return { status: 'stored_without_text' as const, commentId: comment.id };
   }
 
-  // 5. Upsert Customer Comment
-  const comment = await prisma.comment.upsert({
-    where: { externalCommentId: event.externalCommentId },
-    create: {
-      postId: post.id,
-      parentCommentId: internalParentCommentId,
-      externalCommentId: event.externalCommentId,
-      authorName: event.authorName,
-      authorUsername: event.authorUsername,
-      authorExternalId: event.authorExternalId,
-      body: event.body,
-      isFromBrand: false,
-      isHidden: event.verb === 'hide',
-      publishedAt: event.publishedAt || new Date(),
-    },
-    update: {
-      body: event.body,
-      isHidden: event.verb === 'hide',
-    },
-  });
+  // 8. Brand voice scoped to the account's workspace
+  const brandVoice = await resolveBrandVoice(account);
 
-  // 6. Fetch Active BrandVoiceConfig
-  let brandVoice = await prisma.brandVoiceConfig.findUnique({
-    where: { id: 'default' },
-  });
-  if (!brandVoice) {
-    brandVoice = {
-      id: 'default',
-      workspaceId: null,
-      brandName: 'Aether AI',
-      toneGuidelines: 'Helpful, concise, authoritative, and polite. UK English spelling.',
-      prohibitedPhrases: ['10x profit', 'guaranteed outcome'],
-      signOffStyle: 'Best regards, Aether Team',
-      escalationRules: 'Escalate legal or security issues.',
-      updatedAt: new Date(),
-    };
-  }
-
-  // Fetch thread history if this is a reply to an existing comment
+  // 9. Thread context (L-4): the latest replies in the thread, oldest first, excluding this comment.
   const threadHistory: Array<{ author: string; body: string; isFromBrand: boolean }> = [];
-  if (internalParentCommentId) {
-    const parentWithThread = await prisma.comment.findUnique({
-      where: { id: internalParentCommentId },
-      include: {
+  if (threadRootId) {
+    const root = await prisma.comment.findUnique({
+      where: { id: threadRootId },
+      select: {
+        authorName: true,
+        body: true,
+        isFromBrand: true,
         replies: {
-          take: 5,
-          orderBy: { publishedAt: 'asc' },
+          where: { id: { not: comment.id } },
+          orderBy: { publishedAt: 'desc' },
+          take: THREAD_CONTEXT_REPLIES,
+          select: { authorName: true, body: true, isFromBrand: true },
         },
       },
     });
-    if (parentWithThread) {
-      threadHistory.push({
-        author: parentWithThread.authorName,
-        body: parentWithThread.body,
-        isFromBrand: parentWithThread.isFromBrand,
-      });
-      for (const r of parentWithThread.replies) {
-        threadHistory.push({
-          author: r.authorName,
-          body: r.body,
-          isFromBrand: r.isFromBrand,
-        });
+    if (root) {
+      threadHistory.push({ author: root.authorName, body: root.body, isFromBrand: root.isFromBrand });
+      for (const r of [...root.replies].reverse()) {
+        threadHistory.push({ author: r.authorName, body: r.body, isFromBrand: r.isFromBrand });
       }
     }
   }
 
-  // 7. Execute LLM Classification & Reply Drafting
+  // 10. LLM Classification & Reply Drafting
   const triageResult = await triageComment({
     postCaption: post.caption || '',
     commentBody: comment.body,
@@ -203,73 +231,129 @@ export async function processCommentEvent(event: WebhookCommentEvent) {
     threadHistory,
   });
 
-  // Determine initial status (spec §5.3.5 + escalation path)
-  const initialStatus = resolveInitialStatus(triageResult, brandVoice.escalationRules);
+  const freshStatus = resolveInitialStatus(triageResult, brandVoice.escalationRules);
+  const aiFields = {
+    aiPriority: triageResult.priority as PriorityLevel,
+    aiCategory: triageResult.category as CommentCategory,
+    sentiment: triageResult.sentiment as Sentiment,
+    requiresHumanReply: triageResult.requiresHumanReply,
+    aiReasoning: triageResult.reasoning,
+    topicTags: triageResult.extractedTopicTags,
+    aiDraftReply: triageResult.draftReply,
+  };
 
-  // Upsert CommentTriage. `aiPriority`/`aiCategory` preserve the model's original
-  // call so human overrides can be measured (override-rate KPI, C-15).
-  const triageRecord = await prisma.commentTriage.upsert({
-    where: { commentId: comment.id },
-    create: {
-      commentId: comment.id,
-      status: initialStatus,
-      priority: triageResult.priority as PriorityLevel,
-      category: triageResult.category as CommentCategory,
-      aiPriority: triageResult.priority as PriorityLevel,
-      aiCategory: triageResult.category as CommentCategory,
-      sentiment: triageResult.sentiment as Sentiment,
-      requiresHumanReply: triageResult.requiresHumanReply,
-      aiReasoning: triageResult.reasoning,
-      topicTags: triageResult.extractedTopicTags,
-      aiDraftReply: triageResult.draftReply,
-    },
-    update: {
-      priority: triageResult.priority as PriorityLevel,
-      category: triageResult.category as CommentCategory,
-      aiPriority: triageResult.priority as PriorityLevel,
-      aiCategory: triageResult.category as CommentCategory,
-      sentiment: triageResult.sentiment as Sentiment,
-      requiresHumanReply: triageResult.requiresHumanReply,
-      aiReasoning: triageResult.reasoning,
-      topicTags: triageResult.extractedTopicTags,
-      aiDraftReply: triageResult.draftReply,
-      status: initialStatus,
-    },
-  });
+  let triageRecord;
+  const existingTriage = existing?.triage ?? null;
+  if (!existingTriage) {
+    // `aiPriority`/`aiCategory` preserve the model's original call so human overrides
+    // can be measured (override-rate KPI, C-15).
+    triageRecord = await prisma.commentTriage.upsert({
+      where: { commentId: comment.id },
+      create: {
+        commentId: comment.id,
+        status: freshStatus,
+        priority: triageResult.priority as PriorityLevel,
+        category: triageResult.category as CommentCategory,
+        ...aiFields,
+      },
+      update: {},
+    });
+  } else {
+    // Edited comment: refresh AI fields, but keep anything a person has decided (H-1).
+    const overrides = await prisma.triageOverride.findMany({
+      where: { commentId: comment.id },
+      select: { field: true },
+    });
+    const touched = new Set(overrides.map((o) => o.field));
+    const plan = planRetriage(
+      existingTriage,
+      {
+        statusTouched: touched.has('status'),
+        priorityTouched: touched.has('priority'),
+        categoryTouched: touched.has('category'),
+      },
+      { priority: triageResult.priority as PriorityLevel, category: triageResult.category, status: freshStatus }
+    );
+    triageRecord = await prisma.commentTriage.update({
+      where: { commentId: comment.id },
+      data: {
+        ...aiFields,
+        ...(plan.priority ? { priority: plan.priority } : {}),
+        ...(plan.category ? { category: plan.category as CommentCategory } : {}),
+        ...(plan.status ? { status: plan.status } : {}),
+      },
+    });
+  }
 
-  // 8. Generate Vector Embedding for High-Signal Inquiries
-  if (
-    triageResult.category === 'LEAD_ENQUIRY' ||
-    triageResult.category === 'PRODUCT_QUESTION' ||
-    triageResult.category === 'COMPLAINT_SUPPORT'
-  ) {
+  // 11. Follow-up in a thread (H-3): the inbox lists thread roots only, so reopen the root.
+  if (!existingTriage && threadRootId) {
+    await reopenThreadForFollowUp(threadRootId, triageRecord.status, triageRecord.priority);
+  }
+
+  // 12. Vector Embedding for High-Signal Inquiries
+  if (HIGH_SIGNAL_CATEGORIES.has(triageResult.category)) {
     await updateCommentEmbedding(comment.id, post.caption || '', comment.body);
   }
 
-  return { status: 'classified', commentId: comment.id, triage: triageRecord };
+  return { status: existingTriage ? ('retriaged' as const) : ('classified' as const), commentId: comment.id, triage: triageRecord };
 }
 
-/**
- * Maps a triage result to its initial queue status.
- *
- *  - `requiresHumanReply === false` → IGNORED (never auto-ANSWERED; nothing was answered).
- *  - escalation (model flag, or COMPLAINT_SUPPORT + P1_CRITICAL while the brand has
- *    escalation rules configured) → ESCALATED.
- *  - otherwise DRAFT_READY when a draft exists, NEEDS_REPLY when it does not.
- */
-export function resolveInitialStatus(
-  triage: Pick<TriageResult, 'requiresHumanReply' | 'escalate' | 'category' | 'priority' | 'draftReply'>,
-  escalationRules: string | null | undefined
-): TriageStatus {
-  if (!triage.requiresHumanReply) {
-    return TriageStatus.IGNORED;
+async function resolveBrandVoice(account: AccountWithWorkspace) {
+  const found = account.workspace
+    ? await findBrandVoiceForWorkspace(account.workspace)
+    : await prisma.brandVoiceConfig.findUnique({ where: { id: DEFAULT_BRAND_VOICE_ID } });
+  return found ?? defaultBrandVoiceData(account.workspace?.name ?? account.name);
+}
+
+async function syncBrandReply(
+  event: WebhookCommentEvent,
+  account: AccountWithWorkspace,
+  postId: string,
+  internalParentCommentId: string | null,
+  threadRootId: string | null,
+  hasText: boolean
+) {
+  const brandComment = await prisma.comment.upsert({
+    where: { externalCommentId: event.externalCommentId },
+    create: {
+      postId,
+      parentCommentId: internalParentCommentId,
+      externalCommentId: event.externalCommentId,
+      authorName: account.name,
+      authorUsername: account.handle,
+      authorExternalId: account.externalAccountId,
+      body: event.body,
+      isFromBrand: true,
+      publishedAt: event.publishedAt || new Date(),
+    },
+    update: { ...(hasText ? { body: event.body } : {}) },
+  });
+
+  // Mark the thread answered — unless it already is (M-1: an echo of an in-app reply
+  // must not overwrite who replied or the original respondedAt used for TTFR).
+  if (internalParentCommentId) {
+    await markThreadAnswered({
+      commentIds: [internalParentCommentId, threadRootId].filter((v): v is string => Boolean(v)),
+      threadRootId,
+      respondedBy: 'Native App (Meta)',
+      mode: 'native_echo',
+    });
   }
 
-  const hasEscalationRules = Boolean(escalationRules && escalationRules.trim().length > 0);
-  const criticalComplaint = triage.category === 'COMPLAINT_SUPPORT' && triage.priority === 'P1_CRITICAL';
-  if (triage.escalate === true || (hasEscalationRules && criticalComplaint)) {
-    return TriageStatus.ESCALATED;
-  }
+  return { status: 'brand_reply_synced' as const, commentId: brandComment.id };
+}
 
-  return triage.draftReply ? TriageStatus.DRAFT_READY : TriageStatus.NEEDS_REPLY;
+async function reopenThreadForFollowUp(rootId: string, childStatus: TriageStatus, childPriority: PriorityLevel) {
+  const root = await prisma.commentTriage.findUnique({
+    where: { commentId: rootId },
+    select: { status: true, priority: true },
+  });
+  if (!root) return;
+  const nextStatus = parentStatusAfterFollowUp(root.status, childStatus);
+  if (!nextStatus) return;
+  await prisma.commentTriage.update({
+    where: { commentId: rootId },
+    data: { status: nextStatus, priority: higherPriority(root.priority, childPriority) },
+  });
+  console.log(`[Worker] Follow-up reopened thread ${rootId}: ${root.status} → ${nextStatus}.`);
 }

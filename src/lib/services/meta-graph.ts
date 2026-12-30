@@ -1,6 +1,17 @@
 import crypto from 'crypto';
 import { Platform } from '@prisma/client';
 import { decryptSecret, isEncryptedSecret } from '@/lib/crypto';
+import { classifyLookupError, type ExistenceResult } from '@/lib/reconcile-policy';
+
+/**
+ * Default Graph API version. v21.0 is removed by Meta on 2027-01-21; calls to a
+ * removed version are silently upgraded to the oldest live one, so pin a current
+ * version and override with META_GRAPH_API_VERSION when Meta ships a new one.
+ */
+export const DEFAULT_GRAPH_API_VERSION = 'v26.0';
+const GRAPH_ROOT = 'https://graph.facebook.com';
+/** Graph Batch API limit. */
+const BATCH_LIMIT = 50;
 
 /** Minimal shape needed to resolve a per-account token (full PlatformAccount rows satisfy it). */
 export interface AccountTokenSource {
@@ -69,6 +80,11 @@ export class MetaGraphError extends Error {
     super(message);
     this.name = 'MetaGraphError';
   }
+
+  /** True when Meta says the object is gone (or invisible to this token: same error, see reconcile-policy). */
+  get looksMissing(): boolean {
+    return classifyLookupError(this) === 'missing';
+  }
 }
 
 export class MetaRateLimitCooldownError extends Error {
@@ -115,10 +131,24 @@ class MetaGraphService {
   private baseUrl: string;
 
   constructor() {
-    this.apiVersion = process.env.META_GRAPH_API_VERSION || 'v21.0';
+    this.apiVersion = process.env.META_GRAPH_API_VERSION?.trim() || DEFAULT_GRAPH_API_VERSION;
     this.appSecret = process.env.META_APP_SECRET || '';
     this.systemToken = process.env.META_SYSTEM_USER_ACCESS_TOKEN || '';
-    this.baseUrl = `https://graph.facebook.com/${this.apiVersion}`;
+    this.baseUrl = `${GRAPH_ROOT}/${this.apiVersion}`;
+  }
+
+  public getApiVersion(): string {
+    return this.apiVersion;
+  }
+
+  /**
+   * `appsecret_proof` = HMAC-SHA256(access_token, app_secret). Required when the Meta
+   * app has "Require App Secret" enabled (recommended for server-to-server apps) and
+   * harmless otherwise. Empty when no app secret is configured.
+   */
+  private appSecretProof(token: string): string {
+    if (!this.appSecret || !token) return '';
+    return crypto.createHmac('sha256', this.appSecret).update(token).digest('hex');
   }
 
   /** True when no live Meta credentials are configured (demo/offline mode). */
@@ -187,12 +217,14 @@ class MetaGraphService {
 
     await this.awaitCooldownOrThrow();
 
-    const url = endpoint.startsWith('http') ? endpoint : `${this.baseUrl}${endpoint}`;
+    // Per-account token (decrypted at call time) when present, else the System User token.
+    const token = getAccountToken(account) || this.systemToken;
+    const target = new URL(endpoint.startsWith('http') ? endpoint : `${this.baseUrl}${endpoint}`);
+    const proof = this.appSecretProof(token);
+    if (proof) target.searchParams.set('appsecret_proof', proof);
+    const url = target.toString();
     const headers = new Headers(options.headers || {});
-    if (!headers.has('Authorization')) {
-      // Per-account token (decrypted at call time) when present, else the System User token.
-      headers.set('Authorization', `Bearer ${getAccountToken(account) || this.systemToken}`);
-    }
+    headers.set('Authorization', `Bearer ${token}`);
 
     let lastError: unknown;
 
@@ -397,7 +429,11 @@ class MetaGraphService {
    * post fetch fails, we ask for `effective_object_story_id` (requires
    * `ads_read`) and re-fetch the underlying story once, flagging it as paid.
    */
-  public async fetchPostDetails(externalPostId: string, platform: Platform): Promise<MetaPostDetails> {
+  public async fetchPostDetails(
+    externalPostId: string,
+    platform: Platform,
+    account?: AccountTokenSource | null
+  ): Promise<MetaPostDetails> {
     const isFacebook = platform === Platform.FACEBOOK;
 
     if (this.isMockMode()) {
@@ -406,8 +442,8 @@ class MetaGraphService {
 
     try {
       return isFacebook
-        ? await this.fetchFacebookPost(externalPostId, { resolveDarkPost: true })
-        : await this.fetchInstagramMedia(externalPostId);
+        ? await this.fetchFacebookPost(externalPostId, { resolveDarkPost: true }, account)
+        : await this.fetchInstagramMedia(externalPostId, account);
     } catch (err) {
       console.warn(`[MetaGraphService] fetchPostDetails(${externalPostId}) failed; using placeholder metadata.`, err);
       // Live mode placeholder: never guess paid status from the ID shape.
@@ -423,14 +459,39 @@ class MetaGraphService {
     }
   }
 
+  /** Validates and URL-encodes a Meta Graph object ID to prevent path/query injection. */
+  private encodeGraphId(id: string, label: string): string {
+    const trimmed = id.trim();
+    if (!trimmed || !/^[A-Za-z0-9_.-]+$/.test(trimmed) || trimmed === '.' || trimmed === '..') {
+      throw new MetaGraphError(`Invalid Meta ${label} identifier`, 400);
+    }
+    return encodeURIComponent(trimmed);
+  }
+
   private async fetchFacebookPost(
     postId: string,
-    opts: { resolveDarkPost: boolean; effectiveStoryId?: string; isPaidAd?: boolean }
+    opts: { resolveDarkPost: boolean; effectiveStoryId?: string; isPaidAd?: boolean },
+    account?: AccountTokenSource | null
   ): Promise<MetaPostDetails> {
     const fields = 'id,message,created_time,permalink_url,from,status_type,promotion_status';
+    const minimalFields = 'id,message,created_time,permalink_url';
+    const safePostId = this.encodeGraphId(postId, 'post');
+    const get = (f: string) =>
+      this.requestWithRetry<Record<string, unknown>>(`/${safePostId}?fields=${f}`, {}, 3, 600, account);
 
     try {
-      const data = await this.requestWithRetry<Record<string, unknown>>(`/${postId}?fields=${fields}`);
+      let data: Record<string, unknown>;
+      try {
+        data = await get(fields);
+      } catch (fieldErr) {
+        // A field removed in a newer Graph version fails the whole read with code 100 (no subcode).
+        // Retry once with the stable core fields before treating the post as unreadable.
+        if (fieldErr instanceof MetaGraphError && fieldErr.code === 100 && fieldErr.subcode === undefined) {
+          data = await get(minimalFields);
+        } else {
+          throw fieldErr;
+        }
+      }
       return {
         id: postId,
         caption: typeof data.message === 'string' ? data.message : '',
@@ -448,25 +509,36 @@ class MetaGraphService {
 
       // Try dark-post resolution: ad objects expose effective_object_story_id.
       const resolved = await this.requestWithRetry<{ effective_object_story_id?: string }>(
-        `/${postId}?fields=effective_object_story_id`
+        `/${safePostId}?fields=effective_object_story_id`,
+        {},
+        3,
+        600,
+        account
       );
       const storyId = resolved.effective_object_story_id;
       if (!storyId || storyId === postId) throw err;
 
       console.log(`[MetaGraphService] Resolved dark post ${postId} → story ${storyId}.`);
-      const story = await this.fetchFacebookPost(storyId, {
-        resolveDarkPost: false,
-        effectiveStoryId: storyId,
-        isPaidAd: true,
-      });
+      const story = await this.fetchFacebookPost(
+        storyId,
+        { resolveDarkPost: false, effectiveStoryId: storyId, isPaidAd: true },
+        account
+      );
       // Keep the original external ID as the key so the Post row matches the webhook.
       return { ...story, id: postId, isPaidAd: true, effectiveStoryId: storyId };
     }
   }
 
-  private async fetchInstagramMedia(mediaId: string): Promise<MetaPostDetails> {
+  private async fetchInstagramMedia(mediaId: string, account?: AccountTokenSource | null): Promise<MetaPostDetails> {
     const fields = 'id,caption,media_type,media_url,permalink,timestamp';
-    const data = await this.requestWithRetry<Record<string, unknown>>(`/${mediaId}?fields=${fields}`);
+    const safeMediaId = this.encodeGraphId(mediaId, 'media');
+    const data = await this.requestWithRetry<Record<string, unknown>>(
+      `/${safeMediaId}?fields=${fields}`,
+      {},
+      3,
+      600,
+      account
+    );
     return {
       id: mediaId,
       caption: typeof data.caption === 'string' ? data.caption : '',
@@ -504,25 +576,105 @@ class MetaGraphService {
   // ---------------------------------------------------------------------------
 
   /**
-   * Returns false when Meta reports the comment no longer exists
-   * (HTTP 404, or Graph error code 100 / GraphMethodException — "Unsupported get
-   * request / object does not exist"). Any other failure is re-thrown so the
-   * reconciliation job never deletes on transient errors. Always true in mock mode.
+   * Canary for the reconcile job (B-2): can this account's token still read the
+   * Page / IG business account itself? If not, every per-comment lookup will come
+   * back as "does not exist" and must not be trusted.
    */
-  public async checkCommentExists(externalCommentId: string): Promise<boolean> {
-    if (this.isMockMode()) return true;
-
+  public async checkAccountReadable(
+    account: AccountTokenSource & { externalAccountId: string }
+  ): Promise<{ ok: boolean; reason?: string }> {
+    if (this.isMockMode()) return { ok: true };
     try {
-      await this.requestWithRetry<{ id: string }>(`/${externalCommentId}?fields=id`);
-      return true;
+      const safeId = this.encodeGraphId(account.externalAccountId, 'account');
+      const res = await this.requestWithRetry<{ id?: string }>(`/${safeId}?fields=id`, {}, 2, 600, account);
+      return res?.id ? { ok: true } : { ok: false, reason: 'Graph returned no id for the account' };
     } catch (err) {
-      if (err instanceof MetaGraphError) {
-        if (err.status === 404 || err.code === 100 || err.type === 'GraphMethodException') {
-          return false;
+      const detail =
+        err instanceof MetaGraphError
+          ? `${err.type ?? 'Graph error'} (code ${err.code ?? '?'}${err.subcode ? `/${err.subcode}` : ''})`
+          : err instanceof Error
+            ? err.message
+            : 'unknown error';
+      return { ok: false, reason: detail };
+    }
+  }
+
+  /**
+   * Existence check for many comments via the Graph Batch API (≤50 lookups per HTTP
+   * call; each item still counts toward rate limits). Per-item results:
+   *  - 'exists'  → 200 with an id;
+   *  - 'missing' → 404, or code 100 / subcode 33 (ambiguous with "no permission"; the
+   *                reconcile job only acts on it behind a canary, circuit breaker and grace period);
+   *  - 'unknown' → anything else (token, permission, throttling, timeouts, null items).
+   * Always 'exists' in mock mode.
+   */
+  public async checkCommentsExist(
+    externalCommentIds: string[],
+    account?: AccountTokenSource | null
+  ): Promise<Map<string, ExistenceResult>> {
+    const results = new Map<string, ExistenceResult>();
+    if (externalCommentIds.length === 0) return results;
+    if (this.isMockMode()) {
+      for (const id of externalCommentIds) results.set(id, 'exists');
+      return results;
+    }
+
+    for (let i = 0; i < externalCommentIds.length; i += BATCH_LIMIT) {
+      const chunk = externalCommentIds.slice(i, i + BATCH_LIMIT);
+      const valid: string[] = [];
+      for (const id of chunk) {
+        try {
+          valid.push(this.encodeGraphId(id, 'comment'));
+        } catch {
+          results.set(id, 'unknown');
         }
       }
-      throw err;
+      if (valid.length === 0) continue;
+
+      const batch = valid.map((safeId) => ({ method: 'GET', relative_url: `${this.apiVersion}/${safeId}?fields=id` }));
+      const body = new URLSearchParams({ batch: JSON.stringify(batch), include_headers: 'false' });
+
+      let items: Array<{ code?: number; body?: string } | null>;
+      try {
+        items = await this.requestWithRetry<Array<{ code?: number; body?: string } | null>>(
+          `${GRAPH_ROOT}/`,
+          { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() },
+          3,
+          600,
+          account
+        );
+      } catch (err) {
+        console.warn(`[MetaGraphService] Batch existence check failed for ${valid.length} comment(s); marking unknown.`, err);
+        for (const safeId of valid) results.set(decodeURIComponent(safeId), 'unknown');
+        continue;
+      }
+
+      valid.forEach((safeId, idx) => {
+        const id = decodeURIComponent(safeId);
+        const item = Array.isArray(items) ? items[idx] : null;
+        if (!item || typeof item.code !== 'number') {
+          results.set(id, 'unknown');
+          return;
+        }
+        if (item.code === 200) {
+          results.set(id, 'exists');
+          return;
+        }
+        let code: number | undefined;
+        let subcode: number | undefined;
+        let type: string | undefined;
+        try {
+          const parsed = JSON.parse(item.body ?? '{}') as { error?: { code?: number; error_subcode?: number; type?: string } };
+          code = parsed.error?.code;
+          subcode = parsed.error?.error_subcode;
+          type = parsed.error?.type;
+        } catch {
+          // non-JSON item body
+        }
+        results.set(id, classifyLookupError({ status: item.code, code, subcode, type }));
+      });
     }
+    return results;
   }
 
   /**
@@ -535,7 +687,8 @@ class MetaGraphService {
     account?: AccountTokenSource | null
   ): Promise<{ success: boolean; externalReplyId: string }> {
     const isFacebook = platform === Platform.FACEBOOK;
-    const endpoint = isFacebook ? `/${externalCommentId}/comments` : `/${externalCommentId}/replies`;
+    const safeId = this.encodeGraphId(externalCommentId, 'comment');
+    const endpoint = isFacebook ? `/${safeId}/comments` : `/${safeId}/replies`;
 
     const result = await this.requestWithRetry<{ id?: string }>(
       endpoint,
@@ -565,7 +718,8 @@ class MetaGraphService {
     account?: AccountTokenSource | null
   ): Promise<{ success: boolean }> {
     const isFacebook = platform === Platform.FACEBOOK;
-    const endpoint = `/${externalCommentId}`;
+    const safeId = this.encodeGraphId(externalCommentId, 'comment');
+    const endpoint = `/${safeId}`;
     const body = isFacebook ? { is_hidden: isHidden } : { hide: isHidden };
 
     await this.requestWithRetry(
@@ -590,7 +744,8 @@ class MetaGraphService {
     externalCommentId: string,
     account?: AccountTokenSource | null
   ): Promise<{ success: boolean }> {
-    await this.requestWithRetry(`/${externalCommentId}`, { method: 'DELETE' }, 3, 600, account);
+    const safeId = this.encodeGraphId(externalCommentId, 'comment');
+    await this.requestWithRetry(`/${safeId}`, { method: 'DELETE' }, 3, 600, account);
 
     return { success: true };
   }

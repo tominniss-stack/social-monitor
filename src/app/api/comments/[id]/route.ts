@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { metaGraph } from '@/lib/services/meta-graph';
+import { metaGraph, MetaGraphError } from '@/lib/services/meta-graph';
+import { metaErrorResponse } from '@/lib/services/meta-error-response';
 import { internalError } from '@/lib/validation';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
 import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
@@ -12,8 +13,8 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
     const { user, workspace } = await requireMembership('MANAGER');
     const { id } = params;
 
-    const comment = await prisma.comment.findUnique({
-      where: { id },
+    const comment = await prisma.comment.findFirst({
+      where: { id, post: { account: accountWorkspaceWhere(workspace) } },
       include: { post: { include: { account: true } } },
     });
 
@@ -22,7 +23,25 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
     }
 
     // Call Meta to delete natively
-    await metaGraph.deleteExternalComment(comment.externalCommentId, comment.post.account);
+    let alreadyGoneOnMeta = false;
+    try {
+      await metaGraph.deleteExternalComment(comment.externalCommentId, comment.post.account);
+    } catch (err) {
+      // L-6: "does not exist" may mean already deleted on Meta, or that the token lost access
+      // (same error). Only trust it when the token can still read the account itself.
+      if (err instanceof MetaGraphError && err.looksMissing) {
+        const canary = await metaGraph.checkAccountReadable(comment.post.account);
+        if (canary.ok) {
+          alreadyGoneOnMeta = true;
+        } else {
+          return metaErrorResponse(err)!;
+        }
+      } else {
+        const mapped = metaErrorResponse(err);
+        if (mapped) return mapped;
+        throw err;
+      }
+    }
 
     // Hard-delete from database (GDPR compliance)
     await prisma.comment.delete({
@@ -35,7 +54,7 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
       action: 'comment.delete',
       targetType: 'comment',
       targetId: id,
-      metadata: { externalCommentId: comment.externalCommentId, platform: comment.post.account.platform },
+      metadata: { externalCommentId: comment.externalCommentId, platform: comment.post.account.platform, alreadyGoneOnMeta },
     });
 
     return NextResponse.json({ success: true, deletedId: id });

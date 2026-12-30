@@ -2,7 +2,12 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { internalError } from '@/lib/validation';
 import { redactPII } from '@/lib/pii';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import {
+  requireMembership,
+  authErrorResponse,
+  accountWorkspaceWhere,
+  clusterWorkspaceWhere,
+} from '@/lib/auth/workspace';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,19 +22,23 @@ export interface ClusterEvidence {
 
 export async function GET() {
   try {
-    await requireMembership('VIEWER');
+    const { workspace } = await requireMembership('VIEWER');
     const clusters = await prisma.contentCluster.findMany({
+      where: clusterWorkspaceWhere(workspace),
       orderBy: { createdAt: 'desc' },
       take: 20,
     });
 
-    // Resolve every referenced sample comment once, then attach redacted
-    // evidence to each cluster. Comments deleted since generation (GDPR) are
-    // simply absent.
+    // Resolve every referenced sample comment once, scoped to this workspace,
+    // then attach redacted evidence to each cluster. Comments deleted since
+    // generation (GDPR) are simply absent.
     const allSampleIds = Array.from(new Set(clusters.flatMap((c) => c.sampleCommentIds)));
     const sampleComments = allSampleIds.length
       ? await prisma.comment.findMany({
-          where: { id: { in: allSampleIds } },
+          where: {
+            id: { in: allSampleIds },
+            post: { account: accountWorkspaceWhere(workspace) },
+          },
           select: {
             id: true,
             body: true,
@@ -63,6 +72,7 @@ export async function GET() {
     const totalQuestionsAnalysed = await prisma.comment.count({
       where: {
         isFromBrand: false,
+        post: { account: accountWorkspaceWhere(workspace) },
         triage: {
           category: { in: ['LEAD_ENQUIRY', 'PRODUCT_QUESTION', 'COMPLAINT_SUPPORT'] },
         },

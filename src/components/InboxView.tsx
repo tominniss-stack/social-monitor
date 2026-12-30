@@ -21,6 +21,7 @@ import {
   User,
   Bot,
   CheckCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { apiFetch } from '@/lib/api-client';
@@ -59,6 +60,13 @@ export function InboxView() {
   const [actionLoading, setActionLoading] = useState(false);
   const [toneLoading, setToneLoading] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+  const [feedbackKind, setFeedbackKind] = useState<'success' | 'error'>('success');
+  const showFeedback = useCallback((text: string, kind: 'success' | 'error' = 'success') => {
+    setFeedbackKind(kind);
+    setFeedbackMessage(text);
+  }, []);
+  // Last AI draft copied into the composer, so polling never overwrites what someone is typing.
+  const lastSyncedDraftRef = useRef<{ id: string | null; draft: string }>({ id: null, draft: '' });
 
   // Real system metrics (C-16): rate-limit budget from /api/health, override KPI from /api/analytics.
   const [rateLimitUsedPercent, setRateLimitUsedPercent] = useState<number | null>(null);
@@ -222,53 +230,82 @@ export function InboxView() {
     if (action === 'hide' && !confirm(`Hide ${ids.length} comment(s) on Meta?`)) return;
     setBulkLoading(true);
     try {
-      const data = await apiFetch('/api/comments/bulk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, action }),
-      });
+      const data = await apiFetch(
+        '/api/comments/bulk',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids, action }),
+        },
+        { quiet: true }
+      );
       if (data.success) {
         const label =
           action === 'mark_answered' ? 'marked as Answered' : action === 'mark_ignored' ? 'marked as Ignored' : 'hidden on Meta';
-        setFeedbackMessage(
-          `${data.affected} comment(s) ${label}${data.failed?.length ? ` (${data.failed.length} failed)` : ''}.`
+        showFeedback(
+          `${data.affected} comment(s) ${label}${data.failed?.length ? ` (${data.failed.length} failed)` : ''}.`,
+          data.failed?.length ? 'error' : 'success'
         );
         setCheckedIds(new Set());
         await fetchComments();
-      } else if (data.error) {
-        setFeedbackMessage(`Bulk action failed: ${data.error}`);
+      } else {
+        showFeedback(`Bulk action failed: ${data.error || 'unknown error'}`, 'error');
       }
     } catch (err) {
       console.error('Bulk action failed:', err);
+      showFeedback('Bulk action failed. Check your connection and try again.', 'error');
     } finally {
       setBulkLoading(false);
     }
   };
 
-  // Sync composer with comment draft
+  // Sync composer with the AI draft: on selection change always; on background refresh only
+  // if the person has not edited the text (polling used to wipe a reply mid-typing).
+  const selectedDraft: string = selectedComment?.triage?.aiDraftReply || '';
+  const selectedId: string | null = selectedComment?.id ?? null;
   useEffect(() => {
-    if (selectedComment) {
-      setReplyText(selectedComment.triage?.aiDraftReply || '');
+    if (!selectedId) return;
+    const last = lastSyncedDraftRef.current;
+    if (last.id !== selectedId) {
+      setReplyText(selectedDraft);
       setFeedbackMessage(null);
+      lastSyncedDraftRef.current = { id: selectedId, draft: selectedDraft };
+      return;
     }
-  }, [selectedCommentId, selectedComment]);
+    if (selectedDraft !== last.draft) {
+      setReplyText((prev) => (prev === last.draft ? selectedDraft : prev));
+      lastSyncedDraftRef.current = { id: selectedId, draft: selectedDraft };
+    }
+  }, [selectedId, selectedDraft]);
 
   // Reply submission
   const handleSendReply = async () => {
     if (!selectedComment || !replyText.trim()) return;
     setActionLoading(true);
     try {
-      const data = await apiFetch(`/api/comments/${selectedComment.id}/reply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: replyText }),
-      });
+      const data = await apiFetch(
+        `/api/comments/${selectedComment.id}/reply`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: replyText }),
+        },
+        { quiet: true }
+      );
       if (data.success) {
-        setFeedbackMessage('Reply published natively to Meta and marked as Answered.');
+        showFeedback(
+          data.duplicate
+            ? 'This reply was already published, so no duplicate was posted.'
+            : 'Reply published natively to Meta and marked as Answered.'
+        );
         await fetchComments();
+      } else {
+        // Keep the typed reply so nothing is lost; explain why it did not go out.
+        showFeedback(`Reply not sent: ${data.error || 'unknown error'}`, 'error');
       }
     } catch (err) {
       console.error('Failed to post reply:', err);
+      showFeedback('Reply not sent. Check your connection and try again; your text is kept.', 'error');
     } finally {
       setActionLoading(false);
     }
@@ -279,15 +316,24 @@ export function InboxView() {
     if (!selectedComment) return;
     setActionLoading(true);
     try {
-      await apiFetch(`/api/comments/${selectedComment.id}/triage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'ANSWERED' }),
-      });
-      setFeedbackMessage('Thread marked as Answered.');
-      await fetchComments();
+      const data = await apiFetch(
+        `/api/comments/${selectedComment.id}/triage`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'ANSWERED' }),
+        },
+        { quiet: true }
+      );
+      if (data.success) {
+        showFeedback('Thread marked as Answered.');
+        await fetchComments();
+      } else {
+        showFeedback(`Could not update status: ${data.error || 'unknown error'}`, 'error');
+      }
     } catch (err) {
       console.error('Failed to update status:', err);
+      showFeedback('Could not update status. Check your connection and try again.', 'error');
     } finally {
       setActionLoading(false);
     }
@@ -299,15 +345,24 @@ export function InboxView() {
     setActionLoading(true);
     try {
       const newHiddenState = !selectedComment.isHidden;
-      await apiFetch(`/api/comments/${selectedComment.id}/visibility`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isHidden: newHiddenState }),
-      });
-      setFeedbackMessage(newHiddenState ? 'Comment hidden on Meta.' : 'Comment unhidden on Meta.');
-      await fetchComments();
+      const data = await apiFetch(
+        `/api/comments/${selectedComment.id}/visibility`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isHidden: newHiddenState }),
+        },
+        { quiet: true }
+      );
+      if (data.success) {
+        showFeedback(newHiddenState ? 'Comment hidden on Meta.' : 'Comment unhidden on Meta.');
+        await fetchComments();
+      } else {
+        showFeedback(`Visibility not changed: ${data.error || 'unknown error'}`, 'error');
+      }
     } catch (err) {
       console.error('Failed to update visibility:', err);
+      showFeedback('Visibility not changed. Check your connection and try again.', 'error');
     } finally {
       setActionLoading(false);
     }
@@ -321,11 +376,16 @@ export function InboxView() {
     }
     setActionLoading(true);
     try {
-      await apiFetch(`/api/comments/${selectedComment.id}`, { method: 'DELETE' });
-      setFeedbackMessage('Comment deleted natively and purged from database.');
-      await fetchComments();
+      const data = await apiFetch(`/api/comments/${selectedComment.id}`, { method: 'DELETE' }, { quiet: true });
+      if (data.success) {
+        showFeedback('Comment deleted natively and purged from database.');
+        await fetchComments();
+      } else {
+        showFeedback(`Comment not deleted: ${data.error || 'unknown error'}`, 'error');
+      }
     } catch (err) {
       console.error('Failed to delete comment:', err);
+      showFeedback('Comment not deleted. Check your connection and try again.', 'error');
     } finally {
       setActionLoading(false);
     }
@@ -343,6 +403,7 @@ export function InboxView() {
       });
       if (data.success && data.aiDraftReply) {
         setReplyText(data.aiDraftReply);
+        if (selectedComment) lastSyncedDraftRef.current = { id: selectedComment.id, draft: data.aiDraftReply };
       }
     } catch (err) {
       console.error('Tone regen failed:', err);
@@ -355,12 +416,12 @@ export function InboxView() {
   const handleOverrideTriage = async (type: 'priority' | 'category', value: string) => {
     if (!selectedComment) return;
     try {
-      await apiFetch(`/api/comments/${selectedComment.id}/triage`, {
+      const data = await apiFetch(`/api/comments/${selectedComment.id}/triage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ [type]: value }),
       });
-      await fetchComments();
+      if (data.success) await fetchComments();
     } catch (err) {
       console.error('Override failed:', err);
     }
@@ -760,14 +821,26 @@ export function InboxView() {
           <div className="p-6 max-w-4xl space-y-6">
             {/* Feedback notification banner */}
             {feedbackMessage && (
-              <div className="flex items-center justify-between rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+              <div
+                role={feedbackKind === 'error' ? 'alert' : 'status'}
+                className={`flex items-center justify-between rounded-lg border px-4 py-2.5 text-xs ${
+                  feedbackKind === 'error'
+                    ? 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300'
+                    : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                }`}
+              >
                 <div className="flex items-center gap-2">
-                  <CheckCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  {feedbackKind === 'error' ? (
+                    <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                  ) : (
+                    <CheckCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  )}
                   <span>{feedbackMessage}</span>
                 </div>
                 <button
                   onClick={() => setFeedbackMessage(null)}
-                  className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900 font-bold"
+                  aria-label="Dismiss message"
+                  className="font-bold opacity-70 hover:opacity-100"
                 >
                   &times;
                 </button>
@@ -820,6 +893,8 @@ export function InboxView() {
               {isPostContextOpen && (
                 <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-start gap-4">
                   {selectedComment.post.mediaUrl && (
+                    // Plain <img> on purpose: the image optimiser is disabled (next.config.mjs) and Meta CDN URLs expire.
+                    // eslint-disable-next-line @next/next/no-img-element
                     <img
                       src={selectedComment.post.mediaUrl}
                       alt="Post visual"

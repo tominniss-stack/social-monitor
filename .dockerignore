@@ -1,0 +1,16 @@
+# Keep the build context small and never ship local secrets or host binaries.
+node_modules
+.next
+.git
+.github
+.vercel
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+npm-debug.log*
+plans
+*.md
+!README.md
+Dockerfile
+.dockerignore

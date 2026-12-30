@@ -1,11 +1,17 @@
+import crypto from 'crypto';
 import { headers } from 'next/headers';
 import type { AuthContext } from './types';
+import {
+  USER_EMAIL_HEADER,
+  USER_NAME_HEADER,
+  USER_GROUPS_HEADER,
+  USER_PROVIDER_HEADER,
+  USER_SIG_HEADER,
+  buildUserSigPayload,
+  getHeaderSigningSecret,
+} from './header-sig';
 
-/** Header names set by src/middleware.ts after successful verification. */
-export const USER_EMAIL_HEADER = 'x-user-email';
-export const USER_NAME_HEADER = 'x-user-name';
-export const USER_GROUPS_HEADER = 'x-user-groups';
-export const USER_PROVIDER_HEADER = 'x-user-provider';
+export { USER_EMAIL_HEADER, USER_NAME_HEADER, USER_GROUPS_HEADER, USER_PROVIDER_HEADER };
 
 export class UnauthenticatedError extends Error {
   readonly status = 401;
@@ -33,12 +39,44 @@ function toProvider(value: string | null): AuthContext['provider'] {
 export function getCurrentUser(): AuthContext {
   const h = headers();
   const email = h.get(USER_EMAIL_HEADER);
-  if (!email) {
+  const rawProvider = h.get(USER_PROVIDER_HEADER);
+  const presentedSig = h.get(USER_SIG_HEADER);
+  if (!email || !rawProvider || !presentedSig) {
     throw new UnauthenticatedError();
   }
 
   const name = h.get(USER_NAME_HEADER) ?? undefined;
   const rawGroups = h.get(USER_GROUPS_HEADER);
+
+  // Verify middleware HMAC signature so forged x-user-* headers can never be trusted.
+  const secret = getHeaderSigningSecret();
+  if (!secret) {
+    throw new UnauthenticatedError();
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', secret)
+    .update(
+      buildUserSigPayload({
+        email,
+        provider: rawProvider,
+        name: name ?? '',
+        groups: rawGroups ?? '',
+      }),
+      'utf8'
+    )
+    .digest('hex');
+
+  const presentedBuf = Buffer.from(presentedSig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (presentedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(presentedBuf, expectedBuf)) {
+    throw new UnauthenticatedError();
+  }
+
+  const provider = toProvider(rawProvider);
+  if (process.env.NODE_ENV === 'production' && provider === 'dev') {
+    throw new UnauthenticatedError();
+  }
+
   const groups = rawGroups
     ? rawGroups
         .split(',')
@@ -50,7 +88,7 @@ export function getCurrentUser(): AuthContext {
     email,
     name,
     groups,
-    provider: toProvider(h.get(USER_PROVIDER_HEADER)),
+    provider,
   };
 }
 

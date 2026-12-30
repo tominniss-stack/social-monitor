@@ -3,13 +3,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { metaGraph } from '@/lib/services/meta-graph';
 import { Platform } from '@prisma/client';
+import { readReconcileLimits, tripsCircuitBreaker, isPastGrace } from '@/lib/reconcile-policy';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
 const LOOKBACK_DAYS = 30;
 const BATCH_SIZE = 50;
-/** Hard cap per invocation so a 15-minute schedule never overlaps itself. */
+/** Hard cap per invocation (checks are batched 50 per Graph call, so this is ≤40 HTTP calls). */
 const MAX_CHECKS_PER_RUN = 2000;
 
 /**
@@ -32,30 +33,56 @@ function isAuthorised(req: NextRequest): boolean {
   return crypto.timingSafeEqual(presented, expected);
 }
 
+interface AccountSummary {
+  platform: Platform;
+  externalAccountId: string;
+  checked: number;
+  /** Newly seen missing this run (grace period started). */
+  marked: number;
+  /** Missing past the grace period → hard-deleted. */
+  deleted: number;
+  /** Previously marked missing, now visible again → marker cleared. */
+  restored: number;
+  unknown: number;
+  /** Set when the account was skipped (canary failed) or the circuit breaker tripped. */
+  skippedReason?: string;
+}
+
 interface ReconcileSummary {
   checked: number;
+  marked: number;
   deleted: number;
+  restored: number;
   clustersScrubbed: number;
   errors: number;
   mockMode: boolean;
-  accounts: Array<{ platform: Platform; externalAccountId: string; checked: number; deleted: number }>;
+  accounts: AccountSummary[];
 }
+
+type CommentRef = { id: string; externalCommentId: string; missingSinceAt: Date | null };
 
 /**
  * Reconciliation: Instagram never emits comment-deletion webhooks, so comments
  * removed natively would persist here forever (GDPR gap, FUNC-6). Each run asks
- * Meta whether recent non-brand comments still exist and hard-deletes those
- * that don't (cascade removes triage + replies), then scrubs the deleted IDs
- * out of ContentCluster.sampleCommentIds. Runs for Facebook too as a safety net
- * for missed `remove` events.
+ * Meta whether recent non-brand comments still exist, then scrubs hard-deleted
+ * IDs out of ContentCluster.sampleCommentIds. Runs for Facebook too as a safety
+ * net for missed `remove` events.
+ *
+ * Safety (B-2): Meta answers "deleted" and "this token cannot see it" with the
+ * same error, so a lost permission used to wipe every comment in the window.
+ * Deletion now requires, per account:
+ *   1. the canary (reading the account itself with the same per-account token) to succeed;
+ *   2. the circuit breaker not to trip (too many "missing" answers in one run = outage);
+ *   3. the comment to have been missing for RECONCILE_DELETE_GRACE_MINUTES already.
  */
 async function reconcile(): Promise<ReconcileSummary> {
-  const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  const limits = readReconcileLimits();
+  const now = new Date();
+  const since = new Date(now.getTime() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
   const mockMode = metaGraph.isMockMode();
 
   const accounts = await prisma.platformAccount.findMany({
-    where: { isActive: true },
-    orderBy: [{ platform: 'asc' }], // enum order: FACEBOOK, INSTAGRAM, … — re-sorted below
+    where: { isActive: true, platform: { in: [Platform.INSTAGRAM, Platform.FACEBOOK] } },
   });
   // Instagram first (the platform with no deletion webhooks), then the rest.
   accounts.sort((a, b) => {
@@ -67,7 +94,9 @@ async function reconcile(): Promise<ReconcileSummary> {
 
   const summary: ReconcileSummary = {
     checked: 0,
+    marked: 0,
     deleted: 0,
+    restored: 0,
     clustersScrubbed: 0,
     errors: 0,
     mockMode,
@@ -77,58 +106,129 @@ async function reconcile(): Promise<ReconcileSummary> {
   const deletedExternalIds: string[] = [];
 
   for (const account of accounts) {
-    const perAccount = { platform: account.platform, externalAccountId: account.externalAccountId, checked: 0, deleted: 0 };
-    let cursor: string | undefined;
+    const perAccount: AccountSummary = {
+      platform: account.platform,
+      externalAccountId: account.externalAccountId,
+      checked: 0,
+      marked: 0,
+      deleted: 0,
+      restored: 0,
+      unknown: 0,
+    };
+    summary.accounts.push(perAccount);
 
-    while (summary.checked < MAX_CHECKS_PER_RUN) {
-      const batch = await prisma.comment.findMany({
-        where: {
-          isFromBrand: false,
-          publishedAt: { gte: since },
-          post: { accountId: account.id },
-        },
+    if (summary.checked >= MAX_CHECKS_PER_RUN) {
+      perAccount.skippedReason = 'run check budget exhausted';
+      continue;
+    }
+
+    // 1. Canary: if the token cannot read the account itself, nothing it says about comments is trustworthy.
+    const canary = await metaGraph.checkAccountReadable(account);
+    if (!canary.ok) {
+      perAccount.skippedReason = `canary failed: ${canary.reason ?? 'unknown'}`;
+      summary.errors += 1;
+      console.error(
+        `[Reconcile] Skipping ${account.platform} ${account.externalAccountId}: token cannot read the account (${canary.reason}). Nothing deleted.`
+      );
+      continue;
+    }
+
+    // 2. Collect candidates: everything already marked missing (even if now outside the
+    //    look-back window, so a mark can always be resolved), then recent comments.
+    const candidates: CommentRef[] = await prisma.comment.findMany({
+      where: { isFromBrand: false, missingSinceAt: { not: null }, post: { accountId: account.id } },
+      select: { id: true, externalCommentId: true, missingSinceAt: true },
+    });
+    const seen = new Set(candidates.map((c) => c.id));
+    let cursor: string | undefined;
+    const accountBudget = Math.max(0, MAX_CHECKS_PER_RUN - summary.checked);
+    while (candidates.length < accountBudget) {
+      const batch: CommentRef[] = await prisma.comment.findMany({
+        where: { isFromBrand: false, publishedAt: { gte: since }, post: { accountId: account.id } },
         orderBy: { id: 'asc' },
         take: BATCH_SIZE,
         ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-        select: { id: true, externalCommentId: true },
+        select: { id: true, externalCommentId: true, missingSinceAt: true },
       });
       if (batch.length === 0) break;
       cursor = batch[batch.length - 1].id;
+      for (const c of batch) if (!seen.has(c.id)) candidates.push(c);
+    }
+    const toCheck = candidates.slice(0, accountBudget);
+    if (toCheck.length === 0) {
+      await prisma.platformAccount.update({ where: { id: account.id }, data: { lastSyncedAt: now } });
+      continue;
+    }
 
-      for (const comment of batch) {
-        if (summary.checked >= MAX_CHECKS_PER_RUN) break;
-        summary.checked += 1;
-        perAccount.checked += 1;
+    // 3. Batch existence check with the account's own token.
+    const existence = await metaGraph.checkCommentsExist(
+      toCheck.map((c) => c.externalCommentId),
+      account
+    );
+    perAccount.checked = toCheck.length;
+    summary.checked += toCheck.length;
 
-        let exists = true;
-        try {
-          exists = await metaGraph.checkCommentExists(comment.externalCommentId);
-        } catch (err) {
-          summary.errors += 1;
-          console.warn(`[Reconcile] Could not verify ${comment.externalCommentId}; leaving in place.`, err);
-          continue;
-        }
+    const missing: CommentRef[] = [];
+    const restored: CommentRef[] = [];
+    for (const c of toCheck) {
+      const r = existence.get(c.externalCommentId) ?? 'unknown';
+      if (r === 'missing') missing.push(c);
+      else if (r === 'exists' && c.missingSinceAt) restored.push(c);
+      else if (r === 'unknown') perAccount.unknown += 1;
+    }
+    summary.errors += perAccount.unknown;
 
-        if (exists) continue;
+    if (restored.length > 0) {
+      await prisma.comment.updateMany({
+        where: { id: { in: restored.map((c) => c.id) } },
+        data: { missingSinceAt: null },
+      });
+      perAccount.restored = restored.length;
+      summary.restored += restored.length;
+    }
 
-        try {
-          await prisma.comment.delete({ where: { id: comment.id } });
-          summary.deleted += 1;
-          perAccount.deleted += 1;
-          deletedInternalIds.push(comment.id);
-          deletedExternalIds.push(comment.externalCommentId);
-          console.log(
-            `[Reconcile - GDPR] Hard-deleted ${account.platform} comment ${comment.externalCommentId} (no longer exists on Meta).`
-          );
-        } catch (err) {
-          summary.errors += 1;
-          console.error(`[Reconcile] Failed to delete ${comment.externalCommentId}:`, err);
-        }
+    // 4. Circuit breaker: a large share of "missing" answers looks like a token/permission outage.
+    if (tripsCircuitBreaker(toCheck.length, missing.length, limits)) {
+      perAccount.skippedReason = `circuit breaker: ${missing.length}/${toCheck.length} reported missing`;
+      console.error(
+        `[Reconcile] Circuit breaker tripped for ${account.platform} ${account.externalAccountId}: ` +
+          `${missing.length}/${toCheck.length} comments reported missing (limit ${Math.round(limits.maxMissingRatio * 100)}%). ` +
+          'Nothing marked or deleted; check the account token and permissions.'
+      );
+      continue;
+    }
+
+    // 5. Grace period: first sighting only marks; a later run past the grace window deletes.
+    const toMark = missing.filter((c) => !c.missingSinceAt);
+    const toDelete = missing.filter((c) => isPastGrace(c.missingSinceAt, now, limits));
+
+    if (toMark.length > 0) {
+      await prisma.comment.updateMany({
+        where: { id: { in: toMark.map((c) => c.id) }, missingSinceAt: null },
+        data: { missingSinceAt: now },
+      });
+      perAccount.marked = toMark.length;
+      summary.marked += toMark.length;
+    }
+
+    for (const comment of toDelete) {
+      try {
+        // Cascade removes triage and replies (GDPR hard delete).
+        await prisma.comment.delete({ where: { id: comment.id } });
+        perAccount.deleted += 1;
+        summary.deleted += 1;
+        deletedInternalIds.push(comment.id);
+        deletedExternalIds.push(comment.externalCommentId);
+        console.log(
+          `[Reconcile - GDPR] Hard-deleted ${account.platform} comment ${comment.externalCommentId} (missing on Meta since ${comment.missingSinceAt?.toISOString()}).`
+        );
+      } catch (err) {
+        summary.errors += 1;
+        console.error(`[Reconcile] Failed to delete ${comment.externalCommentId}:`, err);
       }
     }
 
-    summary.accounts.push(perAccount);
-    await prisma.platformAccount.update({ where: { id: account.id }, data: { lastSyncedAt: new Date() } });
+    await prisma.platformAccount.update({ where: { id: account.id }, data: { lastSyncedAt: now } });
   }
 
   // Scrub deleted IDs from cluster evidence. sampleCommentIds may hold internal
@@ -158,11 +258,13 @@ async function handle(req: NextRequest): Promise<NextResponse> {
   try {
     const summary = await reconcile();
     console.log(
-      `[Reconcile] Done in ${Date.now() - startedAt}ms — checked=${summary.checked} deleted=${summary.deleted} clustersScrubbed=${summary.clustersScrubbed} errors=${summary.errors}${summary.mockMode ? ' (mock mode)' : ''}`
+      `[Reconcile] Done in ${Date.now() - startedAt}ms — checked=${summary.checked} marked=${summary.marked} deleted=${summary.deleted} restored=${summary.restored} clustersScrubbed=${summary.clustersScrubbed} errors=${summary.errors}${summary.mockMode ? ' (mock mode)' : ''}`
     );
     return NextResponse.json({
       checked: summary.checked,
+      marked: summary.marked,
       deleted: summary.deleted,
+      restored: summary.restored,
       clustersScrubbed: summary.clustersScrubbed,
       errors: summary.errors,
       mockMode: summary.mockMode,

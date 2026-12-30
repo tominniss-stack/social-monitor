@@ -10,6 +10,7 @@ export const PUBLIC_PATHS = [
   '/api/webhooks/meta', // Meta HMAC X-Hub-Signature-256
   '/api/inngest', // INNGEST_SIGNING_KEY
   '/api/cron/', // CRON_SECRET bearer or Access service token (prefix match)
+  '/api/healthz', // liveness only; returns no data
   '/auth/denied',
 ] as const;
 

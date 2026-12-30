@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { generateContentClusters } from '@/lib/ai/clustering-agent';
 import { internalError } from '@/lib/validation';
 import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { checkRateLimit } from '@/lib/rate-limit';
 import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
@@ -9,7 +10,15 @@ export const dynamic = 'force-dynamic';
 export async function POST() {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const clusters = await generateContentClusters();
+    const limited = checkRateLimit({
+      bucket: 'insights.generate',
+      key: user.email,
+      limit: 5,
+      windowMs: 10 * 60_000,
+    });
+    if (limited) return limited;
+
+    const clusters = await generateContentClusters(workspace);
 
     await writeAudit({
       workspaceId: workspace.id,

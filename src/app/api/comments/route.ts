@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { internalError } from '@/lib/validation';
 import { Platform, TriageStatus, CommentCategory, Prisma } from '@prisma/client';
-import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, accountWorkspaceWhere, SAFE_ACCOUNT_SELECT } from '@/lib/auth/workspace';
+import { OPEN_STATUSES } from '@/lib/workers/triage-policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,8 +39,11 @@ export async function GET(req: NextRequest) {
     // Base filter: top-level comments belonging to this workspace's accounts.
     const accountWhere: Prisma.PlatformAccountWhereInput = { ...accountWorkspaceWhere(workspace) };
 
-    // Platform filter
+    // Platform filter (validated against Prisma Platform enum)
     if (platform && platform !== 'ALL') {
+      if (!(Object.values(Platform) as string[]).includes(platform)) {
+        return NextResponse.json({ error: 'Invalid platform filter' }, { status: 400 });
+      }
       accountWhere.platform = platform as Platform;
     }
 
@@ -60,9 +64,9 @@ export async function GET(req: NextRequest) {
     // Queue filter
     switch (queue) {
       case 'NEEDS_ATTENTION':
-        where.triage = {
-          status: { in: [TriageStatus.UNREAD, TriageStatus.NEEDS_REPLY, TriageStatus.DRAFT_READY] },
-        };
+        // Every open status, ESCALATED included (it sorts first by priority). Matches
+        // analytics.needsAttentionCount and the statuses a follow-up can reopen a thread to.
+        where.triage = { status: { in: [...OPEN_STATUSES] } };
         where.isHidden = false;
         break;
       case 'HIGH_INTENT':
@@ -117,7 +121,7 @@ export async function GET(req: NextRequest) {
       include: {
         post: {
           include: {
-            account: true,
+            account: { select: SAFE_ACCOUNT_SELECT },
           },
         },
         triage: true,

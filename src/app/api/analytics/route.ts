@@ -1,40 +1,48 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { OPEN_STATUSES } from '@/lib/workers/triage-policy';
 import { internalError } from '@/lib/validation';
 import { PriorityLevel, CommentCategory, Sentiment, TriageStatus } from '@prisma/client';
 import {
   getAiOverrideRatePercent,
   getMedianIngestionLatencySeconds,
+  getMedianTtfrMinutesByPriority,
   getRateLimitBudgetUsedPercent,
   getWebhookHealth,
-  median,
 } from '@/lib/metrics';
 import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
 
 export const dynamic = 'force-dynamic';
 
+/** Statuses that still need a person; same list as the inbox "Needs Attention" queue. */
+const NEEDS_ATTENTION: TriageStatus[] = [...OPEN_STATUSES];
+
 /**
  * Every figure here is computed from stored data or live module state.
  * Metrics with no underlying data are returned as `null` (never a baseline).
+ * Aggregation happens in Postgres (L-1); no comment rows are loaded into memory.
  */
 export async function GET() {
   try {
     const { workspace } = await requireMembership('VIEWER');
     const now = new Date();
+    const commentWhere = { isFromBrand: false, post: { account: accountWorkspaceWhere(workspace) } };
 
-    const [comments, ingestionLatencySeconds, aiOverrideRatePercent, webhookHealth] = await Promise.all([
-      prisma.comment.findMany({
-        where: { isFromBrand: false, post: { account: accountWorkspaceWhere(workspace) } },
-        select: { publishedAt: true, triage: true },
-      }),
-      getMedianIngestionLatencySeconds(now),
-      getAiOverrideRatePercent(now),
-      getWebhookHealth(now),
-    ]);
+    const [totalComments, byStatus, byCategory, bySentiment, ttfr, ingestionLatencySeconds, aiOverrideRatePercent, webhookHealth] =
+      await Promise.all([
+        prisma.comment.count({ where: commentWhere }),
+        prisma.commentTriage.groupBy({ by: ['status'], where: { comment: commentWhere }, _count: { _all: true } }),
+        prisma.commentTriage.groupBy({ by: ['category'], where: { comment: commentWhere }, _count: { _all: true } }),
+        prisma.commentTriage.groupBy({ by: ['sentiment'], where: { comment: commentWhere }, _count: { _all: true } }),
+        getMedianTtfrMinutesByPriority(workspace),
+        getMedianIngestionLatencySeconds(workspace, now),
+        getAiOverrideRatePercent(workspace, now),
+        getWebhookHealth(workspace, now),
+      ]);
 
-    const totalComments = comments.length;
-    let answeredCount = 0;
-    let needsAttentionCount = 0;
+    const statusCount = (s: TriageStatus) => byStatus.find((r) => r.status === s)?._count._all ?? 0;
+    const answeredCount = statusCount(TriageStatus.ANSWERED);
+    const needsAttentionCount = NEEDS_ATTENTION.reduce((sum, s) => sum + statusCount(s), 0);
 
     const categoryBreakdown: Record<CommentCategory, number> = {
       LEAD_ENQUIRY: 0,
@@ -44,47 +52,14 @@ export async function GET() {
       GENERAL_CHAT: 0,
       SPAM_TROLL: 0,
     };
+    for (const r of byCategory) categoryBreakdown[r.category] = r._count._all;
 
-    const sentimentBreakdown: Record<Sentiment, number> = {
-      POSITIVE: 0,
-      NEUTRAL: 0,
-      NEGATIVE: 0,
-    };
+    const sentimentBreakdown: Record<Sentiment, number> = { POSITIVE: 0, NEUTRAL: 0, NEGATIVE: 0 };
+    for (const r of bySentiment) sentimentBreakdown[r.sentiment] = r._count._all;
 
-    const p1ResponseTimesMinutes: number[] = [];
-    const p2ResponseTimesMinutes: number[] = [];
-
-    for (const c of comments) {
-      if (!c.triage) continue;
-
-      if (c.triage.status === TriageStatus.ANSWERED) {
-        answeredCount++;
-      } else if (
-        c.triage.status === TriageStatus.UNREAD ||
-        c.triage.status === TriageStatus.NEEDS_REPLY ||
-        c.triage.status === TriageStatus.DRAFT_READY
-      ) {
-        needsAttentionCount++;
-      }
-
-      categoryBreakdown[c.triage.category] = (categoryBreakdown[c.triage.category] || 0) + 1;
-      sentimentBreakdown[c.triage.sentiment] = (sentimentBreakdown[c.triage.sentiment] || 0) + 1;
-
-      // TTFR for answered comments
-      if (c.triage.respondedAt) {
-        const diffMinutes = Math.max(
-          0,
-          (c.triage.respondedAt.getTime() - c.publishedAt.getTime()) / (1000 * 60)
-        );
-        if (c.triage.priority === PriorityLevel.P1_CRITICAL) {
-          p1ResponseTimesMinutes.push(diffMinutes);
-        } else if (c.triage.priority === PriorityLevel.P2_HIGH) {
-          p2ResponseTimesMinutes.push(diffMinutes);
-        }
-      }
-    }
-
-    const roundMinutes = (v: number | null) => (v === null ? null : Math.round(v));
+    const roundMinutes = (v: number | null | undefined) => (v === null || v === undefined ? null : Math.round(v));
+    const p1 = ttfr[PriorityLevel.P1_CRITICAL];
+    const p2 = ttfr[PriorityLevel.P2_HIGH];
 
     return NextResponse.json({
       success: true,
@@ -93,10 +68,10 @@ export async function GET() {
         answeredCount,
         needsAttentionCount,
         responseRatePercent: totalComments > 0 ? Math.round((answeredCount / totalComments) * 100) : 0,
-        medianP1TtfrMinutes: roundMinutes(median(p1ResponseTimesMinutes)),
-        medianP2TtfrMinutes: roundMinutes(median(p2ResponseTimesMinutes)),
-        p1SampleSize: p1ResponseTimesMinutes.length,
-        p2SampleSize: p2ResponseTimesMinutes.length,
+        medianP1TtfrMinutes: roundMinutes(p1?.median),
+        medianP2TtfrMinutes: roundMinutes(p2?.median),
+        p1SampleSize: p1?.sampleSize ?? 0,
+        p2SampleSize: p2?.sampleSize ?? 0,
         ingestionLatencySeconds,
         aiOverrideRatePercent,
         webhookStatus: webhookHealth.webhookStatus,

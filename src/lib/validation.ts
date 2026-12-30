@@ -43,12 +43,38 @@ export const bulkCommentsSchema = z.object({
 });
 export type BulkCommentsInput = z.infer<typeof bulkCommentsSchema>;
 
+/** Empty string → null, so a cleared form field removes the link. */
+const blankToNull = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? null : v);
+
+const httpUrl = z
+  .string()
+  .trim()
+  .max(500)
+  .refine((v) => {
+    try {
+      const u = new URL(v);
+      return u.protocol === 'https:' || u.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }, 'Must be a full http(s) URL, e.g. https://example.com/book');
+
+const emailAddress = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Must be an email address');
+
 export const settingsSchema = z.object({
   brandName: z.string().trim().min(1).max(120),
   toneGuidelines: z.string().max(4000),
   prohibitedPhrases: z.union([z.string().max(4000), z.array(z.string().max(200)).max(50)]),
   signOffStyle: z.string().max(300).optional().nullable(),
   escalationRules: z.string().max(4000),
+  // Links drafts may use (M-10). Optional; drafts never invent links when these are empty.
+  bookingUrl: z.preprocess(blankToNull, httpUrl.nullable().optional()),
+  supportEmail: z.preprocess(blankToNull, emailAddress.nullable().optional()),
+  docsUrl: z.preprocess(blankToNull, httpUrl.nullable().optional()),
 });
 export type SettingsInput = z.infer<typeof settingsSchema>;
 

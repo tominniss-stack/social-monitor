@@ -3,7 +3,8 @@ import { prisma } from '@/lib/prisma';
 import { processCommentEvent } from '@/lib/workers/comment-pipeline';
 import { Platform } from '@prisma/client';
 import { parseBody, simulateSchema, internalError } from '@/lib/validation';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
+import { checkRateLimit } from '@/lib/rate-limit';
 import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
@@ -17,10 +18,28 @@ function isSimulatorEnabled(): boolean {
   return process.env.ENABLE_SIMULATOR === 'true' || process.env.NODE_ENV !== 'production';
 }
 
-// Account IDs must exist in PlatformAccount (seeded by prisma/seed.ts) — the
-// pipeline rejects unknown accounts rather than creating phantom ones.
-const SIM_IG_ACCOUNT_ID = 'ig_biz_9928374102';
-const SIM_FB_ACCOUNT_ID = 'fb_page_1092837465';
+/**
+ * Simulated events always target an account in the CALLER's workspace (M-7) and a
+ * post id derived from that account, so a simulation can never write into another
+ * tenant's accounts or posts. The pipeline rejects unknown accounts, so a workspace
+ * needs at least one Instagram / Facebook account (the seed creates demo ones).
+ */
+async function simAccount(workspace: Parameters<typeof accountWorkspaceWhere>[0], preferred: Platform) {
+  const accounts = await prisma.platformAccount.findMany({
+    where: { ...accountWorkspaceWhere(workspace), isActive: true, platform: { in: [Platform.INSTAGRAM, Platform.FACEBOOK] } },
+    orderBy: { createdAt: 'asc' },
+    select: { platform: true, externalAccountId: true },
+  });
+  return accounts.find((a) => a.platform === preferred) ?? accounts[0] ?? null;
+}
+
+const simPostId = (externalAccountId: string, kind: 'ad' | 'organic') => `sim_post_${externalAccountId}_${kind === 'ad' ? 'ad' : 'organic'}`;
+
+const noAccount = () =>
+  NextResponse.json(
+    { error: 'This workspace has no active Facebook or Instagram account to simulate against. Add one in Settings or run the seed.' },
+    { status: 400 }
+  );
 
 export async function POST(req: NextRequest) {
   if (!isSimulatorEnabled()) {
@@ -29,6 +48,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const { user, workspace } = await requireMembership('MANAGER');
+    const limited = checkRateLimit({ bucket: 'webhooks.simulate', key: user.email, limit: 20, windowMs: 60_000 });
+    if (limited) return limited;
     const parsed = await parseBody(req, simulateSchema);
     if (!parsed.ok) return parsed.response;
     const { scenario, customComment } = parsed.data;
@@ -46,10 +67,12 @@ export async function POST(req: NextRequest) {
 
     // 1. Paid Ad Pricing Lead (Instagram)
     if (scenario === 'paid_ad_lead') {
+      const acct = await simAccount(workspace, Platform.INSTAGRAM);
+      if (!acct) return noAccount();
       const result = await processCommentEvent({
-        platform: Platform.INSTAGRAM,
-        accountId: SIM_IG_ACCOUNT_ID,
-        externalPostId: 'ig_ad_88302',
+        platform: acct.platform,
+        accountId: acct.externalAccountId,
+        externalPostId: simPostId(acct.externalAccountId, 'ad'),
         externalCommentId: `sim_ig_lead_${timestamp}`,
         authorName: 'Amelia Watson',
         authorUsername: 'amelia_ventures',
@@ -66,10 +89,12 @@ export async function POST(req: NextRequest) {
 
     // 2. Product Feature Question (Facebook Organic)
     if (scenario === 'product_question') {
+      const acct = await simAccount(workspace, Platform.FACEBOOK);
+      if (!acct) return noAccount();
       const result = await processCommentEvent({
-        platform: Platform.FACEBOOK,
-        accountId: SIM_FB_ACCOUNT_ID,
-        externalPostId: 'fb_post_77201',
+        platform: acct.platform,
+        accountId: acct.externalAccountId,
+        externalPostId: simPostId(acct.externalAccountId, 'organic'),
         externalCommentId: `sim_fb_question_${timestamp}`,
         authorName: 'David H. Miller',
         authorExternalId: `user_fb_${timestamp}`,
@@ -85,10 +110,12 @@ export async function POST(req: NextRequest) {
 
     // 3. Customer Support Complaint (Instagram)
     if (scenario === 'support_complaint') {
+      const acct = await simAccount(workspace, Platform.INSTAGRAM);
+      if (!acct) return noAccount();
       const result = await processCommentEvent({
-        platform: Platform.INSTAGRAM,
-        accountId: SIM_IG_ACCOUNT_ID,
-        externalPostId: 'ig_post_88301',
+        platform: acct.platform,
+        accountId: acct.externalAccountId,
+        externalPostId: simPostId(acct.externalAccountId, 'organic'),
         externalCommentId: `sim_ig_complaint_${timestamp}`,
         authorName: 'Jessica Taylor',
         authorUsername: 'jess_taylor_pr',
@@ -110,6 +137,7 @@ export async function POST(req: NextRequest) {
         where: {
           isFromBrand: false,
           externalCommentId: { startsWith: 'sim_' },
+          post: { account: accountWorkspaceWhere(workspace) },
           triage: {
             status: { in: ['NEEDS_REPLY', 'DRAFT_READY', 'UNREAD'] },
           },
@@ -158,6 +186,7 @@ export async function POST(req: NextRequest) {
         where: {
           isFromBrand: false,
           externalCommentId: { startsWith: 'sim_' },
+          post: { account: accountWorkspaceWhere(workspace) },
         },
         orderBy: { publishedAt: 'desc' },
         include: { post: { include: { account: true } } },

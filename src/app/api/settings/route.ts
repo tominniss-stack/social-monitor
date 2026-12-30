@@ -1,10 +1,17 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { parseBody, settingsSchema, internalError } from '@/lib/validation';
-import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
+import {
+  requireMembership,
+  authErrorResponse,
+  accountWorkspaceWhere,
+  SAFE_ACCOUNT_SELECT,
+  DEFAULT_WORKSPACE_SLUG,
+} from '@/lib/auth/workspace';
 import { writeAudit } from '@/lib/audit';
 import { metaGraph } from '@/lib/services/meta-graph';
-import { getOrCreateBrandVoiceForWorkspace, findBrandVoiceForWorkspace, DEFAULT_BRAND_VOICE_ID } from '@/lib/brand-voice';
+import { findBrandVoiceForWorkspace, defaultBrandVoiceData, DEFAULT_BRAND_VOICE_ID } from '@/lib/brand-voice';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,28 +19,18 @@ export async function GET() {
   try {
     const { workspace, role } = await requireMembership('VIEWER');
 
-    const [brandVoice, accounts, tokenStatus] = await Promise.all([
-      getOrCreateBrandVoiceForWorkspace(workspace.id),
+    // Read-only (L-10): a GET never creates rows. Unsaved workspaces get unsaved defaults.
+    const [savedBrandVoice, accounts, tokenStatus] = await Promise.all([
+      findBrandVoiceForWorkspace(workspace),
       prisma.platformAccount.findMany({
         where: accountWorkspaceWhere(workspace),
         orderBy: { platform: 'asc' },
         // Never ship the (encrypted) token to the browser.
-        select: {
-          id: true,
-          platform: true,
-          externalAccountId: true,
-          name: true,
-          handle: true,
-          avatarUrl: true,
-          isActive: true,
-          lastSyncedAt: true,
-          workspaceId: true,
-          createdAt: true,
-          updatedAt: true,
-        },
+        select: SAFE_ACCOUNT_SELECT,
       }),
       metaGraph.checkTokenValidity(),
     ]);
+    const brandVoice = savedBrandVoice ?? { ...defaultBrandVoiceData(workspace.name), isDefault: true };
 
     return NextResponse.json({
       success: true,
@@ -42,8 +39,10 @@ export async function GET() {
       accounts,
       tokenStatus,
       metaConfig: {
-        appId: process.env.META_APP_ID || '1029384756',
-        apiVersion: process.env.META_GRAPH_API_VERSION || 'v21.0',
+        // Never a fabricated fallback (L-10): null means "not configured".
+        appId: process.env.META_APP_ID && !process.env.META_APP_ID.startsWith('your_') ? process.env.META_APP_ID : null,
+        apiVersion: metaGraph.getApiVersion(),
+        mode: metaGraph.isMockMode() ? 'demo' : 'live',
         webhookVerifyToken: process.env.META_WEBHOOK_VERIFY_TOKEN ? '••••••••' : 'Not Configured',
         hasSystemToken: Boolean(process.env.META_SYSTEM_USER_ACCESS_TOKEN),
       },
@@ -58,7 +57,8 @@ export async function POST(req: NextRequest) {
     const { user, workspace } = await requireMembership('ADMIN');
     const parsed = await parseBody(req, settingsSchema);
     if (!parsed.ok) return parsed.response;
-    const { brandName, toneGuidelines, prohibitedPhrases, signOffStyle, escalationRules } = parsed.data;
+    const { brandName, toneGuidelines, prohibitedPhrases, signOffStyle, escalationRules, bookingUrl, supportEmail, docsUrl } =
+      parsed.data;
 
     const phrasesArray = (
       Array.isArray(prohibitedPhrases) ? prohibitedPhrases : prohibitedPhrases.split(',')
@@ -73,17 +73,25 @@ export async function POST(req: NextRequest) {
       prohibitedPhrases: phrasesArray,
       signOffStyle: signOffStyle?.trim() || null,
       escalationRules,
+      bookingUrl: bookingUrl ?? null,
+      supportEmail: supportEmail ?? null,
+      docsUrl: docsUrl ?? null,
     };
 
-    // Resolve by workspace, falling back to the legacy 'default' row (and claiming it for this workspace).
-    const existing = await findBrandVoiceForWorkspace(workspace.id);
+    // Resolve strictly within this workspace (falling back to the legacy 'default' row
+    // only for the default workspace, never touching another tenant's brand voice).
+    const existing = await findBrandVoiceForWorkspace(workspace);
     const updated = existing
       ? await prisma.brandVoiceConfig.update({
           where: { id: existing.id },
           data: { ...data, workspaceId: existing.workspaceId ?? workspace.id },
         })
       : await prisma.brandVoiceConfig.create({
-          data: { id: DEFAULT_BRAND_VOICE_ID, workspaceId: workspace.id, ...data },
+          data: {
+            id: workspace.slug === DEFAULT_WORKSPACE_SLUG ? DEFAULT_BRAND_VOICE_ID : crypto.randomUUID(),
+            workspaceId: workspace.id,
+            ...data,
+          },
         });
 
     await writeAudit({
@@ -97,6 +105,7 @@ export async function POST(req: NextRequest) {
         prohibitedPhraseCount: phrasesArray.length,
         toneGuidelinesLength: toneGuidelines.length,
         escalationRulesLength: escalationRules.length,
+        links: { booking: Boolean(bookingUrl), support: Boolean(supportEmail), docs: Boolean(docsUrl) },
       },
     });
 

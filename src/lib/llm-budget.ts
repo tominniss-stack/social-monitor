@@ -6,8 +6,9 @@ import { prisma } from '@/lib/prisma';
  * Every OpenAI-backed code path calls `assertBudget(kind)` before making the
  * request. The call is counted atomically in `LlmUsageDay` (upsert + increment)
  * and `LlmBudgetExceededError` is thrown once the day's call count passes
- * `LLM_DAILY_CALL_LIMIT` (default 500). Callers degrade gracefully (deterministic
- * triage, template briefs, 429 on tone regen).
+ * `LLM_DAILY_CALL_LIMIT` (default 500). Interactive calls ('tone', 'clustering')
+ * also enforce a separate cap (`LLM_INTERACTIVE_DAILY_LIMIT`, default 40% of
+ * total) so user bursts can never starve automated webhook triage.
  *
  * Fail-open: if the budget table is unreachable we warn and allow the call —
  * the budget must never be the reason a webhook comment goes untriaged. An
@@ -18,6 +19,7 @@ import { prisma } from '@/lib/prisma';
 export type LlmCallKind = 'triage' | 'tone' | 'clustering' | 'embedding';
 
 const DEFAULT_DAILY_CALL_LIMIT = 500;
+const INTERACTIVE_KINDS: ReadonlySet<LlmCallKind> = new Set(['tone', 'clustering']);
 
 /** Rough per-call token estimates used only for the `estTokens` column. */
 const EST_TOKENS: Record<LlmCallKind, number> = {
@@ -43,31 +45,58 @@ export function getDailyCallLimit(): number {
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_DAILY_CALL_LIMIT;
 }
 
+/**
+ * Separate cap for user-triggered calls ('tone', 'clustering') so interactive
+ * bursts can never starve automated webhook triage/embeddings. Defaults to 40%
+ * of the total daily call limit.
+ */
+export function getInteractiveDailyLimit(): number {
+  const raw = Number(process.env.LLM_INTERACTIVE_DAILY_LIMIT);
+  if (Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  return Math.max(1, Math.floor(getDailyCallLimit() * 0.4));
+}
+
 /** 'YYYY-MM-DD' in UTC — the counter resets at midnight UTC. */
 export function currentUsageDay(now: Date = new Date()): string {
   return now.toISOString().slice(0, 10);
 }
 
-// In-memory mirror (per process). Keyed by day so it self-resets.
-const memory: { day: string; calls: number } = { day: '', calls: 0 };
+// In-memory mirrors (per process). Keyed by day so they self-reset.
+const memory: { day: string; calls: number; interactiveCalls: number } = {
+  day: '',
+  calls: 0,
+  interactiveCalls: 0,
+};
 
-function bumpMemory(day: string): number {
+function bumpMemory(day: string, isInteractive: boolean): { calls: number; interactiveCalls: number } {
   if (memory.day !== day) {
     memory.day = day;
     memory.calls = 0;
+    memory.interactiveCalls = 0;
   }
   memory.calls += 1;
-  return memory.calls;
+  if (isInteractive) memory.interactiveCalls += 1;
+  return { calls: memory.calls, interactiveCalls: memory.interactiveCalls };
 }
 
 /**
  * Counts one call of `kind` for today and throws when over budget.
+ * Interactive calls ('tone', 'clustering') also enforce a separate cap so they
+ * cannot exhaust the budget reserved for live webhook triage.
  * Resolves normally (fail-open) if the database cannot be reached.
  */
 export async function assertBudget(kind: LlmCallKind): Promise<void> {
   const day = currentUsageDay();
   const limit = getDailyCallLimit();
-  const memoryCalls = bumpMemory(day);
+  const isInteractive = INTERACTIVE_KINDS.has(kind);
+  const { calls: memoryCalls, interactiveCalls } = bumpMemory(day, isInteractive);
+
+  if (isInteractive) {
+    const interactiveLimit = getInteractiveDailyLimit();
+    if (interactiveCalls > interactiveLimit) {
+      throw new LlmBudgetExceededError(day, interactiveCalls, interactiveLimit);
+    }
+  }
 
   let calls = memoryCalls;
   try {

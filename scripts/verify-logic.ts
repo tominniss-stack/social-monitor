@@ -1,0 +1,142 @@
+/**
+ * Standalone checks for the pure decision rules behind the audit fixes:
+ * reconcile safety (B-2), re-triage and follow-ups (H-1/H-3/M-1), the
+ * deterministic classifier (L-5), draft links (M-10) and webhook verbs (H-2).
+ *
+ * Run: npm run verify:logic
+ * Exits 1 on any failed assertion. No test framework or database required.
+ * Relative imports only: ts-node does not resolve the `@/` alias.
+ */
+import { TriageStatus, PriorityLevel } from '@prisma/client';
+import {
+  resolveInitialStatus,
+  planRetriage,
+  parentStatusAfterFollowUp,
+  shouldMarkParentAnswered,
+  higherPriority,
+} from '../src/lib/workers/triage-policy';
+import {
+  classifyLookupError,
+  tripsCircuitBreaker,
+  isPastGrace,
+  readReconcileLimits,
+} from '../src/lib/reconcile-policy';
+import { runDeterministicTriage, phraseMatcher } from '../src/lib/ai/deterministic-triage';
+import { allowedLinksPrompt, brandCta } from '../src/lib/brand-links';
+import { toVerb } from '../src/lib/services/meta-webhook-parser';
+
+let failures = 0;
+let passes = 0;
+
+function check(label: string, ok: boolean, detail?: unknown) {
+  if (ok) {
+    passes += 1;
+    return;
+  }
+  failures += 1;
+  console.error(`  ✗ ${label}${detail !== undefined ? `\n      got: ${JSON.stringify(detail)}` : ''}`);
+}
+
+// ---------------------------------------------------------------------------
+console.log('Reconcile: lookup error classification (B-2)');
+check('404 is missing', classifyLookupError({ status: 404 }) === 'missing');
+check('code 100 / subcode 33 is missing', classifyLookupError({ status: 400, code: 100, subcode: 33 }) === 'missing');
+check('code 190 (bad token) is unknown', classifyLookupError({ status: 400, code: 190 }) === 'unknown');
+check('code 10 (permission) is unknown', classifyLookupError({ status: 403, code: 10 }) === 'unknown');
+check('code 200 (permission) is unknown', classifyLookupError({ status: 403, code: 200 }) === 'unknown');
+check('code 100 with another subcode is unknown', classifyLookupError({ status: 400, code: 100, subcode: 2018218 }) === 'unknown');
+check('5xx is unknown', classifyLookupError({ status: 500 }) === 'unknown');
+
+console.log('Reconcile: circuit breaker and grace period');
+const limits = readReconcileLimits({});
+check('defaults: 20% ratio, 5 minimum, 24h grace', limits.maxMissingRatio === 0.2 && limits.minMissingForRatio === 5 && limits.graceMinutes === 1440, limits);
+check('env overrides are read', readReconcileLimits({ RECONCILE_DELETE_GRACE_MINUTES: '0', RECONCILE_MAX_MISSING_RATIO: '0.5' }).graceMinutes === 0);
+check('invalid env falls back to default', readReconcileLimits({ RECONCILE_MAX_MISSING_RATIO: '7' }).maxMissingRatio === 0.2);
+check('20 of 20 missing trips the breaker (the audit repro)', tripsCircuitBreaker(20, 20, limits));
+check('19 of 20 missing trips the breaker', tripsCircuitBreaker(20, 19, limits));
+check('2 of 20 missing does not trip', !tripsCircuitBreaker(20, 2, limits));
+check('4 of 4 missing is below the minimum count, so no trip', !tripsCircuitBreaker(4, 4, limits));
+check('6 of 10 missing trips', tripsCircuitBreaker(10, 6, limits));
+const now = new Date('2026-12-29T12:00:00Z');
+check('never-marked comment is not past grace', !isPastGrace(null, now, limits));
+check('marked 1h ago is not past a 24h grace', !isPastGrace(new Date(now.getTime() - 3600_000), now, limits));
+check('marked 25h ago is past a 24h grace', isPastGrace(new Date(now.getTime() - 25 * 3600_000), now, limits));
+
+// ---------------------------------------------------------------------------
+console.log('Triage: initial status');
+const base = { requiresHumanReply: true, escalate: false, category: 'PRODUCT_QUESTION', priority: 'P2_HIGH', draftReply: 'hi' };
+check('draft → DRAFT_READY', resolveInitialStatus(base, '') === TriageStatus.DRAFT_READY);
+check('no draft → NEEDS_REPLY', resolveInitialStatus({ ...base, draftReply: null }, '') === TriageStatus.NEEDS_REPLY);
+check('no reply needed → IGNORED', resolveInitialStatus({ ...base, requiresHumanReply: false }, '') === TriageStatus.IGNORED);
+check('escalate flag → ESCALATED', resolveInitialStatus({ ...base, escalate: true }, '') === TriageStatus.ESCALATED);
+
+console.log('Triage: re-triage keeps human decisions (H-1)');
+const answered = {
+  status: TriageStatus.ANSWERED,
+  priority: PriorityLevel.P4_LOW,
+  category: 'GENERAL_CHAT',
+  aiPriority: PriorityLevel.P2_HIGH,
+  aiCategory: 'PRODUCT_QUESTION',
+  respondedAt: new Date(),
+};
+const fresh = { priority: PriorityLevel.P1_CRITICAL, category: 'COMPLAINT_SUPPORT', status: TriageStatus.ESCALATED };
+const p1 = planRetriage(answered, { statusTouched: false, priorityTouched: false, categoryTouched: false }, fresh);
+check('answered thread keeps its status', p1.status === undefined, p1);
+check('human-changed priority (≠ AI value) is kept', p1.priority === undefined, p1);
+check('human-changed category (≠ AI value) is kept', p1.category === undefined, p1);
+const untouched = { ...answered, status: TriageStatus.DRAFT_READY, priority: PriorityLevel.P2_HIGH, category: 'PRODUCT_QUESTION', respondedAt: null };
+const p2 = planRetriage(untouched, { statusTouched: false, priorityTouched: false, categoryTouched: false }, fresh);
+check('untouched triage takes the fresh values', p2.status === TriageStatus.ESCALATED && p2.priority === PriorityLevel.P1_CRITICAL && p2.category === 'COMPLAINT_SUPPORT', p2);
+const p3 = planRetriage(untouched, { statusTouched: true, priorityTouched: true, categoryTouched: false }, fresh);
+check('TriageOverride rows protect status and priority', p3.status === undefined && p3.priority === undefined && p3.category === 'COMPLAINT_SUPPORT', p3);
+
+console.log('Triage: follow-ups reopen the thread (H-3) and echoes keep attribution (M-1)');
+check('escalated follow-up escalates an answered thread', parentStatusAfterFollowUp(TriageStatus.ANSWERED, TriageStatus.ESCALATED) === TriageStatus.ESCALATED);
+check('needs-reply follow-up reopens an answered thread', parentStatusAfterFollowUp(TriageStatus.ANSWERED, TriageStatus.NEEDS_REPLY) === TriageStatus.NEEDS_REPLY);
+check('draft-ready follow-up reopens an ignored thread', parentStatusAfterFollowUp(TriageStatus.IGNORED, TriageStatus.DRAFT_READY) === TriageStatus.DRAFT_READY);
+check('ignored follow-up leaves the thread alone', parentStatusAfterFollowUp(TriageStatus.ANSWERED, TriageStatus.IGNORED) === null);
+check('open thread is not downgraded by a lesser follow-up', parentStatusAfterFollowUp(TriageStatus.ESCALATED, TriageStatus.NEEDS_REPLY) === null);
+check('escalated follow-up escalates an open thread', parentStatusAfterFollowUp(TriageStatus.DRAFT_READY, TriageStatus.ESCALATED) === TriageStatus.ESCALATED);
+check('echo does not re-stamp an answered parent', shouldMarkParentAnswered(TriageStatus.ANSWERED) === false);
+check('echo marks an open parent answered', shouldMarkParentAnswered(TriageStatus.NEEDS_REPLY) === true);
+check('higherPriority picks P1 over P4', higherPriority(PriorityLevel.P4_LOW, PriorityLevel.P1_CRITICAL) === PriorityLevel.P1_CRITICAL);
+
+// ---------------------------------------------------------------------------
+console.log('Deterministic classifier: word boundaries (L-5)');
+const bv = { brandName: 'Acme', toneGuidelines: '', prohibitedPhrases: [], escalationRules: '' };
+const classify = (body: string, links = {}) =>
+  runDeterministicTriage({ postCaption: '', commentBody: body, authorName: 'Sam', brandVoice: { ...bv, ...links } });
+check('"non-profit" is not spam', classify('We are a non-profit, do you offer discounts?').category !== 'SPAM_TROLL', classify('We are a non-profit, do you offer discounts?').category);
+check('real crypto spam is still spam', classify('DM me to double your crypto profit').category === 'SPAM_TROLL');
+check('"capital" does not match "api"', !phraseMatcher(['api'])('our capital city'));
+check('"download" does not match "down"', !phraseMatcher(['down'])('where can I download it'));
+check('"site is down" matches "down"', phraseMatcher(['down'])('the site is down'));
+check('"dm @" still matches with its symbol', phraseMatcher(['dm @'])('dm @cryptoking now'));
+check('"500%" still matches', phraseMatcher(['500%'])('guaranteed 500% returns'));
+check('pricing question is a lead', classify('How much is the enterprise plan?').category === 'LEAD_ENQUIRY');
+
+console.log('Draft links (M-10)');
+const lead = classify('What is your pricing?');
+check('no configured links → no URL or email in the draft', !/https?:\/\/|@|aether/i.test(lead.draftReply ?? ''), lead.draftReply);
+const leadWithLink = classify('What is your pricing?', { bookingUrl: 'https://acme.example/book' });
+check('configured booking link is used', (leadWithLink.draftReply ?? '').includes('https://acme.example/book'), leadWithLink.draftReply);
+const complaint = classify('Your app is broken and I want a refund', { supportEmail: 'help@acme.example' });
+check('configured support email is used', (complaint.draftReply ?? '').includes('help@acme.example'), complaint.draftReply);
+check('prompt forbids links when none are configured', allowedLinksPrompt({}).includes('never include any URL'));
+check('prompt lists configured links', allowedLinksPrompt({ docsUrl: 'https://docs.acme.example' }).includes('https://docs.acme.example'));
+check('CTA without links invites a DM', brandCta({}).booking.includes('direct message'));
+
+// ---------------------------------------------------------------------------
+console.log('Webhook verbs (H-2)');
+check('unhide is its own verb', toVerb('unhide') === 'unhide');
+check('hide is kept', toVerb('hide') === 'hide');
+check('"edit" alias maps to edited', toVerb('edit') === 'edited');
+check('unknown verb falls back to add', toVerb('block') === 'add');
+
+// ---------------------------------------------------------------------------
+console.log('');
+if (failures > 0) {
+  console.error(`FAILED: ${failures} assertion(s) failed, ${passes} passed.`);
+  process.exit(1);
+}
+console.log(`OK: ${passes} assertions passed.`);

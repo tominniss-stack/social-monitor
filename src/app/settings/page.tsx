@@ -23,11 +23,15 @@ export default function SettingsPage() {
   const [savedSuccess, setSavedSuccess] = useState(false);
 
   // Form State
-  const [brandName, setBrandName] = useState('Aether AI');
+  const [brandName, setBrandName] = useState('');
   const [toneGuidelines, setToneGuidelines] = useState('');
   const [prohibitedPhrases, setProhibitedPhrases] = useState('');
   const [signOffStyle, setSignOffStyle] = useState('');
   const [escalationRules, setEscalationRules] = useState('');
+  const [bookingUrl, setBookingUrl] = useState('');
+  const [supportEmail, setSupportEmail] = useState('');
+  const [docsUrl, setDocsUrl] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Meta accounts
   const [accounts, setAccounts] = useState<any[]>([]);
@@ -46,7 +50,7 @@ export default function SettingsPage() {
         const data = await apiFetch('/api/settings');
         if (data.success) {
           if (data.brandVoice) {
-            setBrandName(data.brandVoice.brandName || 'Aether AI');
+            setBrandName(data.brandVoice.brandName || data.workspace?.name || '');
             setToneGuidelines(data.brandVoice.toneGuidelines || '');
             setProhibitedPhrases(
               Array.isArray(data.brandVoice.prohibitedPhrases)
@@ -55,6 +59,9 @@ export default function SettingsPage() {
             );
             setSignOffStyle(data.brandVoice.signOffStyle || '');
             setEscalationRules(data.brandVoice.escalationRules || '');
+            setBookingUrl(data.brandVoice.bookingUrl || '');
+            setSupportEmail(data.brandVoice.supportEmail || '');
+            setDocsUrl(data.brandVoice.docsUrl || '');
           }
           setAccounts(data.accounts || []);
           setMetaConfig(data.metaConfig || null);
@@ -73,6 +80,7 @@ export default function SettingsPage() {
     e.preventDefault();
     setSaving(true);
     setSavedSuccess(false);
+    setSaveError(null);
 
     try {
       const data = await apiFetch('/api/settings', {
@@ -84,14 +92,22 @@ export default function SettingsPage() {
           prohibitedPhrases,
           signOffStyle,
           escalationRules,
+          bookingUrl,
+          supportEmail,
+          docsUrl,
         }),
-      });
+      }, { quiet: true });
       if (data.success) {
         setSavedSuccess(true);
         setTimeout(() => setSavedSuccess(false), 4000);
+      } else {
+        const fieldErrors = data.details?.fieldErrors as Record<string, string[]> | undefined;
+        const firstField = fieldErrors && Object.entries(fieldErrors).find(([, v]) => v?.length);
+        setSaveError(firstField ? `${firstField[0]}: ${firstField[1][0]}` : data.error || 'Could not save settings.');
       }
     } catch (err) {
       console.error('Failed to save settings:', err);
+      setSaveError('Could not save settings. Check your connection and try again.');
     } finally {
       setSaving(false);
     }
@@ -249,7 +265,7 @@ export default function SettingsPage() {
                     type="text"
                     value={signOffStyle}
                     onChange={(e) => setSignOffStyle(e.target.value)}
-                    placeholder="e.g. Best regards, the Aether Community Team"
+                    placeholder="e.g. Best regards, the Community Team"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-800 dark:text-slate-100 focus:border-indigo-600 focus:outline-none focus:ring-1 focus:ring-indigo-600"
                   />
                 </div>
@@ -267,6 +283,35 @@ export default function SettingsPage() {
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-3 text-xs text-slate-800 dark:text-slate-100 focus:border-indigo-600 focus:outline-none focus:ring-1 focus:ring-indigo-600 font-sans leading-relaxed"
                   />
                 </div>
+
+                {/* Approved links (M-10): drafts only ever use these; empty = no link, invite a DM instead */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {[
+                    { label: 'Booking / Demo URL', value: bookingUrl, set: setBookingUrl, placeholder: 'https://example.com/book', type: 'url' },
+                    { label: 'Support Email', value: supportEmail, set: setSupportEmail, placeholder: 'support@example.com', type: 'email' },
+                    { label: 'Docs URL', value: docsUrl, set: setDocsUrl, placeholder: 'https://docs.example.com', type: 'url' },
+                  ].map((f) => (
+                    <div key={f.label}>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">{f.label}</label>
+                      <input
+                        type={f.type}
+                        value={f.value}
+                        onChange={(e) => f.set(e.target.value)}
+                        placeholder={f.placeholder}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-800 dark:text-slate-100 focus:border-indigo-600 focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                      />
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-1">
+                  AI drafts only include these links. Leave a field empty and drafts invite the customer to send a direct message instead.
+                </p>
+
+                {saveError && (
+                  <p role="alert" className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                    {saveError}
+                  </p>
+                )}
 
                 <div className="pt-2 flex justify-end">
                   <button
@@ -431,7 +476,7 @@ export default function SettingsPage() {
               </div>
 
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 space-y-1 font-mono">
-                <div>Graph API: {metaConfig?.apiVersion || 'v21.0'}</div>
+                <div>Graph API: {metaConfig?.apiVersion || '—'}</div>
                 <div>App Secret: SHA-256 Enabled</div>
               </div>
             </div>

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { WorkspaceRole, type Workspace, type Prisma } from '@prisma/client';
+import { Prisma, WorkspaceRole, type Workspace } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { requireUser, UnauthenticatedError } from './session';
 import type { AuthContext } from './types';
@@ -22,9 +22,14 @@ const ROLE_RANK: Record<WorkspaceRole, number> = {
   ADMIN: 2,
 };
 
+export type ForbiddenCode = 'no_membership' | 'insufficient_role' | 'forbidden';
+
 export class ForbiddenError extends Error {
   readonly status = 403;
-  constructor(message = 'Forbidden') {
+  constructor(
+    message = 'Forbidden',
+    readonly code: ForbiddenCode = 'forbidden'
+  ) {
     super(message);
     this.name = 'ForbiddenError';
   }
@@ -41,12 +46,14 @@ export function roleSatisfies(role: WorkspaceRole, minRole: WorkspaceRole): bool
 }
 
 function isDevIdentity(user: AuthContext): boolean {
-  // "none" = auth delegated entirely to the edge (Cloudflare Access); anyone who
+  // "none" = auth delegated explicitly to the edge (Cloudflare Access); anyone who
   // reaches the app is treated as ADMIN of the default workspace unless a
   // Membership row for their email says otherwise.
-  if (user.provider === 'dev' || user.provider === 'none') return true;
+  if (user.provider === 'none') return true;
+  if (process.env.NODE_ENV === 'production') return false;
+  if (user.provider === 'dev') return true;
   const devEmail = process.env.DEV_USER_EMAIL ?? 'dev@localhost';
-  return process.env.NODE_ENV !== 'production' && user.email.toLowerCase() === devEmail.toLowerCase();
+  return user.email.toLowerCase() === devEmail.toLowerCase();
 }
 
 /**
@@ -89,16 +96,40 @@ export async function requireMembership(minRole: WorkspaceRole = WorkspaceRole.V
     role = WorkspaceRole.ADMIN;
   } else {
     console.warn(`[workspace] No membership for ${user.email}; denying.`);
-    throw new ForbiddenError();
+    throw new ForbiddenError(
+      `${user.email} is not a member of any workspace. Ask a workspace admin to add you.`,
+      'no_membership'
+    );
   }
 
   if (!roleSatisfies(role, minRole)) {
     console.warn(`[workspace] ${user.email} has role ${role} in ${workspace.slug}; ${minRole} required.`);
-    throw new ForbiddenError();
+    throw new ForbiddenError(
+      `Your role (${role.toLowerCase()}) cannot do this. ${minRole.charAt(0)}${minRole.slice(1).toLowerCase()} access is required.`,
+      'insufficient_role'
+    );
   }
 
   return { user, workspace, role };
 }
+
+/**
+ * Prisma `select` for PlatformAccount rows returned to browser clients.
+ * Always omits `accessToken` so encrypted (or legacy plaintext) tokens never leave the server.
+ */
+export const SAFE_ACCOUNT_SELECT = {
+  id: true,
+  platform: true,
+  externalAccountId: true,
+  name: true,
+  handle: true,
+  avatarUrl: true,
+  isActive: true,
+  lastSyncedAt: true,
+  workspaceId: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.PlatformAccountSelect;
 
 /**
  * Prisma `where` fragment scoping PlatformAccount rows to a workspace. Accounts
@@ -111,13 +142,33 @@ export function accountWorkspaceWhere(workspace: Workspace): Prisma.PlatformAcco
     : { workspaceId: workspace.id };
 }
 
+/**
+ * Raw-SQL equivalent of `accountWorkspaceWhere` for queries that join
+ * "PlatformAccount" under `alias` (default `a`). Parameterised, never interpolated.
+ */
+export function accountWorkspaceSql(workspace: Workspace, alias = 'a'): Prisma.Sql {
+  const col = Prisma.raw(`${alias}."workspaceId"`);
+  return workspace.slug === DEFAULT_WORKSPACE_SLUG
+    ? Prisma.sql`(${col} = ${workspace.id} OR ${col} IS NULL)`
+    : Prisma.sql`${col} = ${workspace.id}`;
+}
+
+/**
+ * Prisma `where` fragment scoping ContentCluster rows to a workspace.
+ */
+export function clusterWorkspaceWhere(workspace: Workspace): Prisma.ContentClusterWhereInput {
+  return workspace.slug === DEFAULT_WORKSPACE_SLUG
+    ? { OR: [{ workspaceId: workspace.id }, { workspaceId: null }] }
+    : { workspaceId: workspace.id };
+}
+
 /** Maps auth/authz errors to JSON responses; returns null for anything else. */
 export function authErrorResponse(err: unknown): NextResponse | null {
   if (err instanceof UnauthenticatedError) {
     return NextResponse.json({ error: 'Unauthenticated' }, { status: 401 });
   }
   if (err instanceof ForbiddenError) {
-    return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    return NextResponse.json({ error: err.message, code: err.code }, { status: 403 });
   }
   return null;
 }

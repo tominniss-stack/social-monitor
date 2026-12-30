@@ -6,14 +6,22 @@ import {
   USER_GROUPS_HEADER,
   USER_NAME_HEADER,
   USER_PROVIDER_HEADER,
-} from '@/lib/auth/session';
+  USER_SIG_HEADER,
+  signUserHeaders,
+} from '@/lib/auth/header-sig';
 
 export const config = {
   matcher: ['/((?!_next/static|_next/image|favicon.ico|fonts/).*)'],
 };
 
 /** Headers that only middleware may set. Anything arriving from the client is dropped. */
-const TRUSTED_HEADERS = [USER_EMAIL_HEADER, USER_NAME_HEADER, USER_GROUPS_HEADER, USER_PROVIDER_HEADER];
+const TRUSTED_HEADERS = [
+  USER_EMAIL_HEADER,
+  USER_NAME_HEADER,
+  USER_GROUPS_HEADER,
+  USER_PROVIDER_HEADER,
+  USER_SIG_HEADER,
+];
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
@@ -37,13 +45,21 @@ export async function middleware(req: NextRequest) {
     return NextResponse.redirect(new URL(login ?? '/auth/denied', req.url));
   }
 
-  // Overwrite any client-supplied x-user-* headers with the verified identity.
+  // Overwrite any client-supplied x-user-* headers with the verified identity + HMAC signature.
   const headers = new Headers(req.headers);
   for (const h of TRUSTED_HEADERS) headers.delete(h);
+  const groupsStr = ctx.groups?.length ? ctx.groups.join(',') : '';
+  const sig = await signUserHeaders({
+    email: ctx.email,
+    provider: ctx.provider,
+    name: ctx.name ?? '',
+    groups: groupsStr,
+  });
   headers.set(USER_EMAIL_HEADER, ctx.email);
   headers.set(USER_PROVIDER_HEADER, ctx.provider);
   if (ctx.name) headers.set(USER_NAME_HEADER, ctx.name);
-  if (ctx.groups?.length) headers.set(USER_GROUPS_HEADER, ctx.groups.join(','));
+  if (groupsStr) headers.set(USER_GROUPS_HEADER, groupsStr);
+  headers.set(USER_SIG_HEADER, sig);
 
   return NextResponse.next({ request: { headers } });
 }

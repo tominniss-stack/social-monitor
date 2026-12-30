@@ -10,7 +10,32 @@ import {
 
 const prisma = new PrismaClient();
 
+/**
+ * The seed DELETES every table before inserting demo data (M-8). Refuse unless it is
+ * clearly safe: never in production, and never against a database that already holds
+ * comments, unless SEED_ALLOW_RESET=1 (or --force) is given explicitly.
+ */
+async function assertSafeToReset() {
+  const forced = process.env.SEED_ALLOW_RESET === '1' || process.argv.includes('--force');
+  if (process.env.NODE_ENV === 'production' && !forced) {
+    throw new Error('Refusing to seed: NODE_ENV=production. The seed wipes every table. Set SEED_ALLOW_RESET=1 to override.');
+  }
+  if (forced) return;
+  const [comments, accounts] = await Promise.all([prisma.comment.count(), prisma.platformAccount.count()]);
+  const looksSeeded = await prisma.platformAccount.count({
+    where: { externalAccountId: { in: ['ig_biz_9928374102', 'fb_page_1092837465'] } },
+  });
+  // Re-seeding a database that only holds the demo accounts is fine; anything else needs consent.
+  if ((comments > 0 || accounts > 0) && looksSeeded !== accounts) {
+    throw new Error(
+      `Refusing to seed: the database already has ${accounts} account(s) and ${comments} comment(s) that are not demo data. ` +
+        'The seed wipes every table. Re-run with SEED_ALLOW_RESET=1 if you really want to reset it.'
+    );
+  }
+}
+
 async function main() {
+  await assertSafeToReset();
   console.log('🌱 Starting database seed...');
 
   // 1. Clean existing records
@@ -57,6 +82,10 @@ async function main() {
       signOffStyle: 'Best regards, the Aether Community Team',
       escalationRules:
         'Escalate immediately if user mentions legal proceedings, critical security vulnerabilities, GDPR data deletion demands, or billing discrepancies over £500.',
+      // Demo-only links on the reserved .example TLD, so seeded drafts never point at a real domain.
+      bookingUrl: 'https://aetherai.example/book-demo',
+      supportEmail: 'support@aetherai.example',
+      docsUrl: 'https://docs.aetherai.example',
     },
   });
   console.log('✓ Brand voice config seeded');
@@ -169,7 +198,7 @@ async function main() {
         aiReasoning: 'Explicit enterprise purchasing enquiry from a multi-brand marketing manager with 12 seats requested.',
         topicTags: ['pricing', 'enterprise', 'multi-brand', 'agency-licensing'],
         aiDraftReply:
-          'Hello Charlotte! Our enterprise tier offers custom workspace provisioning for multi-brand agencies with unlimited seats. I have sent details to our solution team—feel free to book a 15-minute briefing directly via aetherai.io/book-demo or send us a quick note at enterprise@aetherai.io.',
+          'Hello Charlotte! Our enterprise tier offers custom workspace provisioning for multi-brand agencies with unlimited seats. I have sent details to our solution team—feel free to book a 15-minute briefing directly via https://aetherai.example/book-demo.',
       },
     },
     // 2. Urgent Complaint / Support on FB Post -> P1_CRITICAL, COMPLAINT_SUPPORT

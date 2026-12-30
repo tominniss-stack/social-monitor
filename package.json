@@ -4,15 +4,18 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 3005",
-    "build": "next build",
+    "build": "prisma generate && next build",
     "start": "next start -p 3005",
+    "start:standalone": "cp -r .next/static .next/standalone/.next/ && node .next/standalone/server.js",
     "lint": "next lint",
     "db:push": "prisma db push",
+    "db:migrate": "node scripts/migrate-deploy.mjs",
     "db:seed": "prisma db seed",
     "db:studio": "prisma studio",
     "db:vector-index": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/setup-vector-index.ts",
     "verify:webhooks": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/verify-webhook-parsing.ts",
-    "verify:pii": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/verify-pii.ts"
+    "verify:pii": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/verify-pii.ts",
+    "verify:logic": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/verify-logic.ts"
   },
   "prisma": {
     "seed": "ts-node --compiler-options {\"module\":\"CommonJS\"} prisma/seed.ts"
@@ -20,6 +23,7 @@
   "dependencies": {
     "@ai-sdk/openai": "^4.0.105",
     "@prisma/client": "^5.22.0",
+    "@vercel/functions": "^3.13.0",
     "ai": "^7.0.157",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -27,7 +31,7 @@
     "inngest": "^4.26.2",
     "jose": "^6.2.14",
     "lucide-react": "^1.64.0",
-    "next": "^14.2.23",
+    "next": "^14.2.35",
     "react": "^18",
     "react-dom": "^18",
     "tailwind-merge": "^3.7.0",
@@ -44,5 +48,8 @@
     "tailwindcss": "^3.4.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.4"
+  },
+  "engines": {
+    "node": ">=20.11 <25"
   }
 }

@@ -17,9 +17,14 @@ import type { MetaWebhookPayload, MetaPageFeedValue, MetaInstagramCommentValue }
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
-const VERBS: ReadonlyArray<WebhookCommentEvent['verb']> = ['add', 'edited', 'remove', 'hide'];
-export const toVerb = (v: unknown): WebhookCommentEvent['verb'] =>
-  (VERBS as ReadonlyArray<string>).includes(v as string) ? (v as WebhookCommentEvent['verb']) : 'add';
+const VERBS: ReadonlyArray<WebhookCommentEvent['verb']> = ['add', 'edited', 'remove', 'hide', 'unhide'];
+/** Aliases Meta uses on some surfaces. Anything unrecognised is treated as `add` (deduplicated downstream). */
+const VERB_ALIASES: Readonly<Record<string, WebhookCommentEvent['verb']>> = { edit: 'edited', update: 'edited', delete: 'remove' };
+export const toVerb = (v: unknown): WebhookCommentEvent['verb'] => {
+  if ((VERBS as ReadonlyArray<string>).includes(v as string)) return v as WebhookCommentEvent['verb'];
+  if (typeof v === 'string' && VERB_ALIASES[v]) return VERB_ALIASES[v];
+  return 'add';
+};
 
 /** Meta sends `created_time` as unix seconds on Page feed events; tolerate ISO strings too. */
 function toDate(v: unknown): Date | undefined {

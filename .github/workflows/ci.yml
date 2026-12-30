@@ -7,7 +7,7 @@ on:
 
 jobs:
   verify:
-    name: Lint, verify & build
+    name: Lint, typecheck, verify & build
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -22,15 +22,18 @@ jobs:
       CF_ACCESS_AUD: ci-aud
       # Prisma only needs a syntactically valid URL to generate the client; no DB is contacted.
       DATABASE_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
+      DIRECT_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Node 20
-        uses: actions/setup-node@v4
+      # Same major as the Dockerfile and .nvmrc. Node 22 ships npm 10, which is
+      # what validates package-lock.json here (an npm 11 lockfile broke `npm ci`, B-1).
+      - name: Setup Node 22
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
         with:
-          node-version: 20
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install dependencies
@@ -38,6 +41,12 @@ jobs:
 
       - name: Generate Prisma client
         run: npx prisma generate
+
+      - name: Validate Prisma schema
+        run: npx prisma validate
+
+      - name: Typecheck
+        run: npx tsc --noEmit
 
       - name: Lint
         run: npm run lint
@@ -47,6 +56,9 @@ jobs:
 
       - name: Verify PII redaction
         run: npm run verify:pii
+
+      - name: Verify decision logic (reconcile safety, re-triage, classifier, links)
+        run: npm run verify:logic
 
       - name: Build
         run: npm run build
@@ -58,3 +70,22 @@ jobs:
       # to a blocking step once the dependency set is stable.
       - name: npm audit (report only)
         run: npm audit --audit-level=high || true
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      # Builds the production image exactly as Coolify does (npm ci on the image's
+      # npm, standalone output). Catches lockfile drift and Dockerfile regressions.
+      - name: Build image
+        run: docker build --pull -t social-monitor:ci .
+
+      - name: Image contains no .env file
+        run: |
+          if docker run --rm --entrypoint sh social-monitor:ci -c 'ls -a /app | grep -E "^\.env"'; then
+            echo "::error::.env file found in the image" && exit 1
+          fi

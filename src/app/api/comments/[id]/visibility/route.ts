@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { metaGraph } from '@/lib/services/meta-graph';
+import { metaErrorResponse } from '@/lib/services/meta-error-response';
 import { parseBody, visibilitySchema, internalError } from '@/lib/validation';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
 import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
@@ -15,8 +16,8 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     if (!parsed.ok) return parsed.response;
     const { isHidden } = parsed.data;
 
-    const comment = await prisma.comment.findUnique({
-      where: { id },
+    const comment = await prisma.comment.findFirst({
+      where: { id, post: { account: accountWorkspaceWhere(workspace) } },
       include: {
         post: { include: { account: true } },
       },
@@ -27,12 +28,18 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     }
 
     // Call Meta API to hide/unhide natively
-    await metaGraph.setCommentVisibility(
-      comment.externalCommentId,
-      comment.post.account.platform,
-      isHidden,
-      comment.post.account
-    );
+    try {
+      await metaGraph.setCommentVisibility(
+        comment.externalCommentId,
+        comment.post.account.platform,
+        isHidden,
+        comment.post.account
+      );
+    } catch (err) {
+      const mapped = metaErrorResponse(err);
+      if (mapped) return mapped;
+      throw err;
+    }
 
     const updated = await prisma.comment.update({
       where: { id },
