@@ -1,5 +1,5 @@
 import type { TriageInput, TriageResult } from './triage-agent';
-import { brandCta } from '../brand-links';
+import { baseDraft, withSignOff } from './fallback-copy';
 
 /*
  * Rule-based classifier used when no OpenAI key is configured, the daily LLM
@@ -27,7 +27,12 @@ export function phraseMatcher(patterns: string[]): (text: string) => boolean {
 /** Deterministic rule-based classifier matching the spec's taxonomy rules. */
 export function runDeterministicTriage(input: TriageInput): TriageResult {
   const text = input.commentBody.toLowerCase();
-  const cta = brandCta(input.brandVoice);
+  // Drafts are a plain starting point in the brand's sign-off; a person edits before sending.
+  const draft = (category: string) =>
+    withSignOff(
+      baseDraft({ authorName: input.authorName, category, links: input.brandVoice }),
+      input.brandVoice.signOffStyle
+    );
   // "non-profit", "nonprofit" etc. are organisations, not spam.
   const spamText = text.replace(/\bnon-?profits?\b/g, ' ');
 
@@ -52,8 +57,8 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: 'NEUTRAL',
       requiresHumanReply: false,
       escalate: false,
-      reasoning: 'Suspected unsolicited promotional or phishing bot.',
-      extractedTopicTags: ['spam', 'unsolicited'],
+      reasoning: 'Looks like spam: a money-making offer, a scam or a bot.',
+      extractedTopicTags: ['spam'],
       draftReply: null,
     };
   }
@@ -83,9 +88,9 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: /\b(not|expensive)\b/.test(text) ? 'NEUTRAL' : 'POSITIVE',
       requiresHumanReply: true,
       escalate: false,
-      reasoning: 'High-intent commercial enquiry requesting pricing, demo, or tier information.',
-      extractedTopicTags: ['pricing', 'lead-intent', input.isPaidAd ? 'ad-conversion' : 'organic-inbound'],
-      draftReply: `Hello ${input.authorName}! Thank you for reaching out to ${input.brandVoice.brandName}. We would be delighted to share pricing and options tailored to your team. ${cta.booking}`,
+      reasoning: input.isPaidAd ? 'Asks about price, a quote or buying, on a paid ad.' : 'Asks about price, a quote or buying.',
+      extractedTopicTags: input.isPaidAd ? ['pricing', 'paid-ad'] : ['pricing'],
+      draftReply: draft('LEAD_ENQUIRY'),
     };
   }
 
@@ -115,11 +120,9 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: 'NEGATIVE',
       requiresHumanReply: true,
       escalate: isUrgent,
-      reasoning: isUrgent
-        ? 'Urgent customer support issue or service disruption reported.'
-        : 'Customer service complaint requiring empathetic investigation.',
-      extractedTopicTags: ['support-issue', 'customer-service'],
-      draftReply: `Hi ${input.authorName}, we are truly sorry to hear this and apologise for the inconvenience caused. Our team is prioritising your report right now. ${cta.support}`,
+      reasoning: isUrgent ? 'Reports a problem and says or implies it is urgent.' : 'Reports a problem or is unhappy about something.',
+      extractedTopicTags: isUrgent ? ['problem', 'urgent'] : ['problem'],
+      draftReply: draft('COMPLAINT_SUPPORT'),
     };
   }
 
@@ -148,9 +151,9 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: 'NEUTRAL',
       requiresHumanReply: true,
       escalate: false,
-      reasoning: 'Product functionality, capability, or integration inquiry regarding post context.',
-      extractedTopicTags: ['product-inquiry', 'capability'],
-      draftReply: `Hi ${input.authorName}! Great question, thanks for asking. ${cta.docs}`,
+      reasoning: 'Asks a question the team needs to answer.',
+      extractedTopicTags: ['question'],
+      draftReply: draft('PRODUCT_QUESTION'),
     };
   }
 
@@ -163,9 +166,9 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: 'POSITIVE',
       requiresHumanReply: false,
       escalate: false,
-      reasoning: 'Positive community sentiment and appreciation.',
-      extractedTopicTags: ['customer-praise', 'brand-love'],
-      draftReply: `Thank you so much, ${input.authorName}! We really appreciate the kind feedback and support 🙌`,
+      reasoning: 'Positive feedback. No reply needed.',
+      extractedTopicTags: ['praise'],
+      draftReply: draft('PRAISE'),
     };
   }
 
@@ -177,8 +180,8 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
       sentiment: 'NEUTRAL',
       requiresHumanReply: false,
       escalate: false,
-      reasoning: 'Brief reaction or emoji-only response.',
-      extractedTopicTags: ['social-reaction'],
+      reasoning: 'A short reaction or emoji. No reply needed.',
+      extractedTopicTags: ['reaction'],
       draftReply: null,
     };
   }
@@ -190,8 +193,8 @@ export function runDeterministicTriage(input: TriageInput): TriageResult {
     sentiment: 'NEUTRAL',
     requiresHumanReply: false,
     escalate: false,
-    reasoning: 'General community discussion and comment thread engagement.',
-    extractedTopicTags: ['community-chat'],
-    draftReply: `Thanks for sharing your thoughts, ${input.authorName}!`,
+    reasoning: 'General chat. No reply needed.',
+    extractedTopicTags: ['chat'],
+    draftReply: draft('GENERAL_CHAT'),
   };
 }

@@ -518,36 +518,36 @@ Requirements:
 
 type Template = Omit<BriefDraft, 'clusterIndex'>;
 
-const TEMPLATES: Record<'pricing' | 'integration' | 'support' | 'generic', (kw: string[]) => Template> = {
-  pricing: () => ({
-    themeTitle: 'Transparent Pricing & Agency Seat Models',
-    summaryInsight:
-      'Prospective customers frequently ask about multi-brand agency licensing and seat-count structures rather than single-tier plans.',
+// Plain, brand-neutral templates: they must make sense for any business. Keywords are
+// raw tokens ("week", "august"), so only the generic template names them.
+const asks = (n: number) => (n === 1 ? 'One comment asks' : `${n} comments ask`);
+
+const TEMPLATES: Record<'pricing' | 'integration' | 'support' | 'generic', (s: ClusterSummary) => Template> = {
+  pricing: (s) => ({
+    themeTitle: 'What things cost',
+    summaryInsight: `${asks(s.size)} about prices. People ask in the comments when they can't find a price anywhere else.`,
     suggestedContentAngle:
-      'Create a visual breakdown dispelling per-seat licensing penalties. Emphasise how a unified workspace tier saves agencies managing multiple brand handles.',
-    recommendedFormats: ['IG Carousel (5 slides)', 'LinkedIn Deep Dive', 'Pricing Calculator Web Tool'],
+      'Post rough prices or price ranges for what people ask about most, say what is included, and say how to get an exact quote.',
+    recommendedFormats: ['Carousel post', 'Pinned FAQ', 'Prices page on the website'],
   }),
-  integration: () => ({
-    themeTitle: 'Ecosystem & CRM Integration Workflows',
-    summaryInsight:
-      'Audience interest centres on how incoming lead enquiries flow automatically into existing sales pipelines such as HubSpot, Salesforce and Zapier without manual copy-pasting.',
+  integration: (s) => ({
+    themeTitle: 'Whether it works with what people already use',
+    summaryInsight: `${asks(s.size)} whether it works with something they already have.`,
     suggestedContentAngle:
-      'A 60-second screen-share showing a high-intent Instagram comment triggering a real-time lead record in the CRM.',
-    recommendedFormats: ['Reels 60s Screen Recording', 'Interactive Product Tour', 'Thread with Video'],
+      'Show it working with the things people mention most, one per slide or clip, and say plainly what does not work.',
+    recommendedFormats: ['Short video', 'Carousel post', 'FAQ entry'],
   }),
-  support: () => ({
-    themeTitle: 'Reliability, Support Response & Service Health',
-    summaryInsight:
-      'Customers raising complaints want confidence that outages, delays and support tickets are handled quickly and transparently.',
-    suggestedContentAngle:
-      'A plain-English explainer on how issues are triaged and escalated, with real response-time commitments and a status page link.',
-    recommendedFormats: ['Carousel Infographic', 'Short FAQ Video', 'Pinned Support Post'],
+  support: (s) => ({
+    themeTitle: 'Problems people are reporting',
+    summaryInsight: `${s.size === 1 ? 'One comment reports' : `${s.size} comments report`} a problem. Others have probably hit it without commenting.`,
+    suggestedContentAngle: 'Say what went wrong, what has been done about it and where to get help, in plain words.',
+    recommendedFormats: ['Pinned post', 'Story', 'Help page update'],
   }),
-  generic: (kw) => ({
-    themeTitle: `Recurring Audience Questions: ${kw.length ? kw.slice(0, 3).join(', ') : 'product fit'}`,
-    summaryInsight: `A recurring cluster of comments centres on ${kw.length ? kw.slice(0, 3).join(', ') : 'how the product fits their workflow'}; the audience wants a clearer, direct answer than the current posts provide.`,
-    suggestedContentAngle: `Answer the most common phrasing head-on in a single post: lead with the question, give the concrete answer, then show it in action.`,
-    recommendedFormats: ['IG Carousel (5 slides)', 'Reels 45s Explainer', 'FB Long-form FAQ'],
+  generic: (s) => ({
+    themeTitle: s.topKeywords.length ? `Questions about ${s.topKeywords.slice(0, 2).join(' and ')}` : 'Questions people keep asking',
+    summaryInsight: `${asks(s.size)} about ${s.topKeywords.length ? s.topKeywords.slice(0, 3).join(', ') : 'the same thing'}. One clear post would answer them all at once.`,
+    suggestedContentAngle: 'Take the most common version of the question, answer it directly, then show it.',
+    recommendedFormats: ['Carousel post', 'Short video', 'FAQ entry'],
   }),
 };
 
@@ -556,7 +556,7 @@ function pickTemplateKey(s: ClusterSummary): keyof typeof TEMPLATES {
   const complaints = s.categoryCounts.COMPLAINT_SUPPORT || 0;
   if (/pric|cost|quote|seat|licen|plan|tier/.test(text)) return 'pricing';
   if (/integrat|zapier|hubspot|salesforce|crm|webhook|slack|api/.test(text)) return 'integration';
-  if (complaints > s.size / 2 || /outage|support|ticket|broken|refund|bug/.test(text)) return 'support';
+  if (complaints > s.size / 2 || /outage|support|problem|ticket|broken|refund|bug/.test(text)) return 'support';
   return 'generic';
 }
 
@@ -565,7 +565,7 @@ export function synthesiseBriefsDeterministically(summaries: ClusterSummary[]): 
   const briefs: BriefDraft[] = [];
   for (const s of summaries.slice(0, MAX_BRIEFS)) {
     const key = pickTemplateKey(s);
-    const t = TEMPLATES[key](s.topKeywords);
+    const t = TEMPLATES[key](s);
     let title = t.themeTitle;
     if (usedTitles.has(title)) {
       title = `${title} (${s.topKeywords[0] || s.topTags[0] || `group ${s.index + 1}`})`;

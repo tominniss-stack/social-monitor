@@ -1,7 +1,8 @@
 /**
  * Standalone checks for the pure decision rules behind the audit fixes:
  * reconcile safety (B-2), re-triage and follow-ups (H-1/H-3/M-1), the
- * deterministic classifier (L-5), draft links (M-10) and webhook verbs (H-2).
+ * deterministic classifier (L-5), draft links (M-10), fallback reply copy and
+ * webhook verbs (H-2).
  *
  * Run: npm run verify:logic
  * Exits 1 on any failed assertion. No test framework or database required.
@@ -23,6 +24,7 @@ import {
 } from '../src/lib/reconcile-policy';
 import { runDeterministicTriage, phraseMatcher } from '../src/lib/ai/deterministic-triage';
 import { allowedLinksPrompt, brandCta } from '../src/lib/brand-links';
+import { firstName, rewriteDraftFallback } from '../src/lib/ai/fallback-copy';
 import { toVerb } from '../src/lib/services/meta-webhook-parser';
 import { isFreshSignature, buildUserSigPayload } from '../src/lib/auth/header-sig';
 import { pageCsp, API_CSP } from '../src/lib/csp';
@@ -129,6 +131,31 @@ check('configured support email is used', (complaint.draftReply ?? '').includes(
 check('prompt forbids links when none are configured', allowedLinksPrompt({}).includes('never include any URL'));
 check('prompt lists configured links', allowedLinksPrompt({ docsUrl: 'https://docs.acme.example' }).includes('https://docs.acme.example'));
 check('CTA without links invites a DM', brandCta({}).booking.includes('direct message'));
+
+// ---------------------------------------------------------------------------
+console.log('Fallback reply copy (no model)');
+check('first name from a full name', firstName('Nina Kowalski') === 'Nina');
+check('title skipped before a first name', firstName('Dr. Oliver Scott') === 'Oliver');
+check('title kept with a lone surname', firstName('Mr Bean') === 'Mr Bean');
+check('handles are not used as names', firstName('hannahlee.bakes') === '' && firstName('user_99') === '');
+const signed = classify('How much is a subscription?', { signOffStyle: 'Cheers, the team' }).draftReply ?? '';
+check('classifier drafts greet by first name', classify('How much?').draftReply?.startsWith('Hi Sam,') === true, classify('How much?').draftReply);
+check('classifier drafts end with the brand sign-off', signed.endsWith('Cheers, the team'), signed);
+const STOCK = /delighted|truly sorry|apologise for the inconvenience|prioritising your report|great question|🙌/i;
+const allDrafts = ['How much?', 'It is broken', 'Does it work with X?', 'Love it, brilliant', 'see you there'].map((b) => classify(b).draftReply ?? '');
+check('classifier drafts avoid stock phrases', allDrafts.every((d) => !STOCK.test(d)), allDrafts.find((d) => STOCK.test(d)));
+const fctx = { authorName: 'Gareth Hughes', category: 'COMPLAINT_SUPPORT', sentiment: 'NEGATIVE', signOffStyle: 'Cheers, the team', links: { bookingUrl: 'https://acme.example/book' } };
+const gareth = 'Hi Gareth, sorry about this. We will refund the second payment. Could you DM us your order number? Cheers, the team';
+const warm = rewriteDraftFallback(gareth, 'empathetic', fctx);
+check('Warmer keeps the draft content', warm.includes('We will refund the second payment.') && warm.includes('order number'), warm);
+check('Warmer is stable when pressed twice', rewriteDraftFallback(warm, 'empathetic', fctx) === warm, warm);
+check('Warmer keeps one sign-off', warm.split('Cheers, the team').length === 2, warm);
+const short = rewriteDraftFallback('Hi Nina, thanks for getting in touch. We do. Book at https://acme.example/book and we can talk. Cheers, the team', 'shorter', { ...fctx, authorName: 'Nina', category: 'LEAD_ENQUIRY' });
+check('Shorter drops filler but keeps the link', !/getting in touch/.test(short) && short.includes('https://acme.example/book'), short);
+const withCta = rewriteDraftFallback('Hi Sam, yes we do. Cheers, the team', 'cta', { ...fctx, authorName: 'Sam', category: 'PRODUCT_QUESTION' });
+check('Add call to action inserts the booking link before the sign-off', withCta === 'Hi Sam, yes we do. You can book a call with us at https://acme.example/book. Cheers, the team', withCta);
+check('Add call to action is a no-op when the link is already there', rewriteDraftFallback(withCta, 'cta', fctx) === withCta);
+check('a rewrite of an empty draft starts one', rewriteDraftFallback('', 'shorter', { ...fctx, links: {} }).length > 0);
 
 // ---------------------------------------------------------------------------
 console.log('Webhook verbs (H-2)');

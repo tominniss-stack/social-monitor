@@ -14,14 +14,14 @@ export interface BrandLinks {
 export function brandCta(links: BrandLinks) {
   return {
     booking: links.bookingUrl
-      ? `You can book a time with our team at ${links.bookingUrl}.`
-      : `Send us a direct message and we'll arrange a time to talk.`,
+      ? `You can book a call with us at ${links.bookingUrl}.`
+      : `Send us a direct message and we'll find a time to talk.`,
     support: links.supportEmail
-      ? `Please email ${links.supportEmail} with your account details so we can look into this straight away.`
-      : `Please send us a direct message with your account details so we can look into this straight away.`,
+      ? `Could you email ${links.supportEmail} with your order or account details? We'll look into it straight away.`
+      : `Could you send us a direct message with your order or account details? We'll look into it straight away.`,
     docs: links.docsUrl
-      ? `Our documentation at ${links.docsUrl} covers this in detail, or let us know if you'd like a walkthrough.`
-      : `Let us know if you'd like a quick walkthrough and we'll set one up.`,
+      ? `There's more on this at ${links.docsUrl}, and we're happy to help if anything's unclear.`
+      : `Send us a direct message and we'll get you an answer.`,
   };
 }
 
