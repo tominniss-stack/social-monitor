@@ -7,9 +7,9 @@ const AUTO_DISMISS_MS = 6000;
 const MAX_VISIBLE = 4;
 
 const KIND_STYLES: Record<ToastDetail['kind'], string> = {
-  error: 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/80 text-rose-800 dark:text-rose-200',
-  success: 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-200',
-  info: 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100',
+  error: 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950 dark:text-red-200',
+  success: 'border-stone-200 bg-white text-stone-800 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100',
+  info: 'border-stone-200 bg-white text-stone-800 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100',
 };
 
 /** Renders messages sent with `toast()`. Identical messages are shown once. */
@@ -50,12 +50,12 @@ export function Toaster() {
         <div
           key={t.id}
           role={t.kind === 'error' ? 'alert' : 'status'}
-          className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs shadow-lg ${KIND_STYLES[t.kind]}`}
+          className={`flex items-start justify-between gap-3 rounded-md border px-3.5 py-2.5 text-[13px] shadow-md ${KIND_STYLES[t.kind]}`}
         >
           <span className="leading-relaxed">{t.message}</span>
           <button
             onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-            className="font-bold opacity-70 hover:opacity-100"
+            className="opacity-50 hover:opacity-100"
             aria-label="Dismiss notification"
           >
             &times;

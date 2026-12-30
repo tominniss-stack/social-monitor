@@ -1,23 +1,24 @@
 import Link from 'next/link';
+import { APP_NAME } from '@/lib/app-config';
 
 export const metadata = {
-  title: 'Access denied',
+  title: 'Not signed in',
 };
 
 export default function AccessDeniedPage() {
   return (
-    <main className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 px-4">
-      <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-4 shadow-sm">
-        <h1 className="text-lg font-semibold text-slate-900 dark:text-white">Access denied</h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          Your identity could not be verified by the application. If you have just signed in through
-          Cloudflare Access, your session may have expired or this application may be misconfigured.
+    <main className="flex min-h-screen items-center justify-center px-6">
+      <div className="w-full max-w-sm">
+        <p className="text-sm font-semibold text-stone-900 dark:text-stone-50">{APP_NAME}</p>
+        <h1 className="mt-6 text-xl font-semibold tracking-tight text-stone-900 dark:text-stone-50">You&apos;re not signed in</h1>
+        <p className="mt-3 text-sm leading-relaxed text-stone-600 dark:text-stone-400">
+          We couldn&apos;t confirm who you are. Your sign-in may have expired. Sign in again to continue.
         </p>
         <Link
           href="/"
-          className="inline-flex items-center justify-center rounded-md bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 transition-colors"
+          className="mt-6 inline-flex items-center rounded-md bg-ink-700 px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-ink-800 dark:bg-ink-300 dark:text-ink-950 dark:hover:bg-ink-200"
         >
-          Try again
+          Sign in again
         </Link>
       </div>
     </main>

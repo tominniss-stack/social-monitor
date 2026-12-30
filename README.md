@@ -1,8 +1,8 @@
 # Comment Desk
 
-Comment Desk is a production-grade internal web application for ingesting Facebook Page and Instagram Business comments (both organic and paid/dark ad posts) in real time via Meta Graph API Webhooks, triaging them using an LLM with Structured Outputs, drafting human-in-the-loop replies, synchronising bi-directional reply states, and clustering recurring customer questions into actionable content briefs.
+Comment Desk is an internal inbox for comments on your Facebook Pages and Instagram Business accounts, including comments on paid (dark) ads. Comments arrive through Meta webhooks. An LLM sorts each one by priority and category and drafts a reply. A person edits and sends it. Replies sent from the Facebook or Instagram apps are picked up too. Recurring questions are grouped into content ideas.
 
-Designed with a platform-agnostic relational schema ready for LinkedIn (Phase 2) and TikTok (Phase 3).
+The schema is not tied to Meta, so LinkedIn and TikTok can be added later (see ROADMAP.md).
 
 ---
 
@@ -13,12 +13,12 @@ Designed with a platform-agnostic relational schema ready for LinkedIn (Phase 2)
 - **Bi-Directional Native State Sync**: Automatically detects replies sent by team members natively on Facebook or Instagram mobile apps, links them into comment threads, and marks parent triage records as `ANSWERED`.
 - **LLM Triage & Draft Engine**: Classifies comments into Priority (`P1_CRITICAL` through `P4_LOW`), Category (`LEAD_ENQUIRY`, `PRODUCT_QUESTION`, etc.), Sentiment, reasoning, and pre-drafts replies matching brand guidelines (UK English). Status mapping follows the spec: `requiresHumanReply` → `DRAFT_READY` (draft present) / `NEEDS_REPLY` (no draft), otherwise `IGNORED`; comments matching the brand's escalation rules (model `escalate` flag, or a `P1_CRITICAL` `COMPLAINT_SUPPORT`) land in `ESCALATED`.
 - **Dark-Post Resolution & Rate-Limit Backoff**: Facebook ad-object post IDs are resolved via `effective_object_story_id` (requires `ads_read`) and flagged `isPaidAd`; `x-app-usage` / `x-business-use-case-usage` headers drive a 60s cooldown at ≥ 90% utilisation and `Retry-After` is honoured on 429/503 (`getRateLimitStatus()` exposes the live figures).
-- **Human-in-the-Loop Composer**: Review, edit, approve, or adjust draft tones (*"Shorter"*, *"More Empathetic"*, *"Include CTA"*), and publish directly back to Meta via the Graph API.
+- **Reply composer**: Edit the suggested draft or rewrite it (*Shorter*, *Warmer*, *Add call to action*), then send it to Meta through the Graph API. Nothing is sent without a person pressing Send.
 - **GDPR Compliance**: Hard-deletes comment data immediately when Meta sends `verb: "remove"` events.
-- **Content Intelligence & Clustering**: Semantic grouping of customer inquiries and pain points over a rolling 30-day window using `pgvector` embeddings to synthesise actionable social content briefs.
-- **SLA Analytics**: Tracks median Time-to-First-Response (TTFR) by priority, ingestion latency, AI classification override rate, and sentiment distributions.
-- **Interactive Webhook Simulator**: Built-in testing suite to simulate realistic scenarios (Paid Ad Lead, Feature Question, Support Outage, Native Mobile Reply Sync, GDPR Deletion) without live Meta traffic.
-- **Full Dark Mode**: System-aware and persistent light/dark mode with custom scrollbars and zero white-flash on page load.
+- **Content ideas**: Groups the last 30 days of questions by meaning (`pgvector` embeddings) and suggests a post for each group, with the anonymised comments behind it.
+- **Analytics**: Median time to first reply for P1 and P2 against their targets, share answered, how often people correct the triage, comments by category and tone, and webhook delay.
+- **Test webhooks**: Send sample events (sales question on an ad, product question, complaint, reply from the Instagram app, comment deleted on Meta) through the pipeline without live Meta traffic.
+- **Dark mode**: Follows the system setting, can be toggled, and loads without a white flash.
 
 ---
 
@@ -265,7 +265,7 @@ When exceeded: triage falls through to the deterministic classifier (logged), to
 - **Webhook heartbeat**: every signed `POST /api/webhooks/meta` writes a `WebhookEventLog` row. `GET /api/health` and `/api/analytics` derive `webhookStatus` (`HEALTHY` ≤ 60 min / `IDLE` / `NO_TRAFFIC`) and `lastWebhookAt` from it. `processedAt` is stamped only on the direct-exec fallback path; queued (Inngest) batches leave it null.
 - **Clustering**: `POST /api/insights/generate` backfills missing embeddings (≤ 50), loads the last 30 days of embedded high-intent comments, clusters them by cosine similarity over the stored pgvector vectors (adaptive threshold, min size 2, max 8 clusters), and passes the *grouped* clusters (redacted sample bodies + tag/category counts) to `gpt-4o`. Without `OPENAI_API_KEY`, a hashed bag-of-words fallback embedding plus template-based synthesis still yields real clusters. Each run replaces all previous briefs atomically.
 - **Overrides**: manual priority/category/status changes in the inbox write `TriageOverride` rows (actor = verified user email); `aiOverrideRatePercent` = distinct overridden comments ÷ AI-triaged comments over 30 days.
-- **Interactive Simulator**: Accessible via the **"Simulate Webhook"** button in the header or at `POST /api/webhooks/simulate`. Disabled in production unless `ENABLE_SIMULATOR=true`. It calls the ingestion pipeline directly (not the signed webhook route nor the queue — the synchronous result is part of its UX), targets an active Instagram / Facebook account **in the caller's own workspace** with simulator-only post IDs (`sim_post_…`), and its destructive scenarios (`native_reply_sync`, `gdpr_deletion`) only ever touch comments whose `externalCommentId` starts with `sim_`.
+- **Interactive Simulator**: Open it with **Test webhook** in the header or from **Settings** or at `POST /api/webhooks/simulate`. Disabled in production unless `ENABLE_SIMULATOR=true`. It calls the ingestion pipeline directly (not the signed webhook route nor the queue — the synchronous result is part of its UX), targets an active Instagram / Facebook account **in the caller's own workspace** with simulator-only post IDs (`sim_post_…`), and its destructive scenarios (`native_reply_sync`, `gdpr_deletion`) only ever touch comments whose `externalCommentId` starts with `sim_`.
 
 ---
 

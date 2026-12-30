@@ -40,7 +40,11 @@ const stranger = await jwt('stranger@audit.test');
 // ---------------------------------------------------------------- Cloudflare Access auth
 check('no token → API 401', (await req('/api/health')).status === 401);
 { const r = await req('/inbox'); check('no token → page redirect to /auth/denied', r.status === 307 && (r.location || '').includes('/auth/denied'), r.location); }
-check('valid JWT (header) → 200', (await req('/api/health', { token: admin })).status === 200);
+{
+  const h = await req('/api/health', { token: admin });
+  check('valid JWT (header) → 200', h.status === 200);
+  check('simulator not offered in production without ENABLE_SIMULATOR', h.json?.simulatorEnabled === false, `simulatorEnabled=${h.json?.simulatorEnabled}`);
+}
 check('valid JWT (cookie) → 200', (await req('/api/health', { cookie: admin })).status === 200);
 check('expired JWT → 401', (await req('/api/health', { token: await jwt('dev@localhost', { exp: Math.floor(Date.now() / 1000) - 60 }) })).status === 401);
 check('wrong audience → 401', (await req('/api/health', { token: await jwt('dev@localhost', { aud: 'other-app' }) })).status === 401);
@@ -75,7 +79,7 @@ check('VIEWER can read', (await req('/api/comments', { token: viewer })).status 
 check('authenticated non-member → 403 on API', (await req('/api/health', { token: stranger })).status === 403);
 {
   const r = await req('/inbox', { token: stranger });
-  check('non-member sees the no-access page, not an empty inbox', r.status === 200 && r.text.includes('have access yet') && r.text.includes('stranger@audit.test') && !r.text.includes('Prioritised Attention Queue'), `status=${r.status}`);
+  check('non-member sees the no-access page, not an empty inbox', r.status === 200 && r.text.includes('have access yet') && r.text.includes('stranger@audit.test') && !r.text.includes('Needs attention'), `status=${r.status}`);
 }
 
 // ---------------------------------------------------------------- Meta Graph (live mode via mock)

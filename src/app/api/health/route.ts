@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
 import { internalError } from '@/lib/validation';
 import { getWebhookHealth, getRateLimitBudgetUsedPercent } from '@/lib/metrics';
-import { requireMembership, authErrorResponse } from '@/lib/auth/workspace';
+import { requireMembership, authErrorResponse, roleSatisfies } from '@/lib/auth/workspace';
 import { getQueueMode } from '@/lib/inngest/client';
 import { metaGraph } from '@/lib/services/meta-graph';
 import { hasOpenAiKey } from '@/lib/ai/models';
+import { isSimulatorEnabled } from '@/lib/simulator';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,7 +15,7 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET() {
   try {
-    const { workspace } = await requireMembership('VIEWER');
+    const { workspace, role } = await requireMembership('VIEWER');
     const health = await getWebhookHealth(workspace);
     return NextResponse.json({
       success: true,
@@ -24,6 +25,8 @@ export async function GET() {
       queueMode: getQueueMode(),
       metaMode: metaGraph.isMockMode() ? 'demo' : 'live',
       aiMode: hasOpenAiKey() ? 'openai' : 'deterministic',
+      // Whether THIS caller can use the simulator (enabled here, and MANAGER+).
+      simulatorEnabled: isSimulatorEnabled() && roleSatisfies(role, 'MANAGER'),
     });
   } catch (err) {
     return authErrorResponse(err) ?? internalError('API Health Error', err);

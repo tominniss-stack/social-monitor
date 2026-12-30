@@ -8,10 +8,12 @@ import {
   accountWorkspaceWhere,
   SAFE_ACCOUNT_SELECT,
   DEFAULT_WORKSPACE_SLUG,
+  roleSatisfies,
 } from '@/lib/auth/workspace';
 import { writeAudit } from '@/lib/audit';
 import { metaGraph } from '@/lib/services/meta-graph';
 import { findBrandVoiceForWorkspace, defaultBrandVoiceData, DEFAULT_BRAND_VOICE_ID } from '@/lib/brand-voice';
+import { isSimulatorEnabled } from '@/lib/simulator';
 
 export const dynamic = 'force-dynamic';
 
@@ -46,6 +48,8 @@ export async function GET() {
         webhookVerifyToken: process.env.META_WEBHOOK_VERIFY_TOKEN ? '••••••••' : 'Not Configured',
         hasSystemToken: Boolean(process.env.META_SYSTEM_USER_ACCESS_TOKEN),
       },
+      // Whether THIS caller can use the simulator (enabled here, and MANAGER+).
+      simulatorEnabled: isSimulatorEnabled() && roleSatisfies(role, 'MANAGER'),
     });
   } catch (err) {
     return authErrorResponse(err) ?? internalError('API Settings GET Error', err);

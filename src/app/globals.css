@@ -4,44 +4,35 @@
 
 @layer base {
   :root {
-    --background: #f8fafc;
-    --foreground: #0f172a;
+    --background: #fafaf9;
+    --foreground: #1c1917;
+    color-scheme: light;
   }
 
   .dark {
-    --background: #020617;
-    --foreground: #f8fafc;
+    --background: #0c0a09;
+    --foreground: #f5f5f4;
+    color-scheme: dark;
   }
 
   body {
-    @apply bg-slate-50 text-slate-900 antialiased transition-colors duration-200 dark:bg-slate-950 dark:text-slate-100;
-    font-feature-settings: "rlig" 1, "calt" 1;
+    @apply bg-stone-50 text-stone-900 antialiased dark:bg-stone-950 dark:text-stone-100;
+  }
+
+  ::selection {
+    @apply bg-ink-200 text-ink-950 dark:bg-ink-700 dark:text-white;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-ink-400 ring-offset-1 ring-offset-white dark:ring-offset-stone-950;
   }
 }
 
-/* Custom crisp scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Quiet scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #d6d3d1 transparent;
 }
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 9999px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
-}
-
-.dark ::-webkit-scrollbar-thumb {
-  background: #334155;
-}
-
-.dark ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+.dark * {
+  scrollbar-color: #44403c transparent;
 }

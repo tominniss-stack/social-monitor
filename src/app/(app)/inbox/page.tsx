@@ -3,7 +3,7 @@ import { InboxView } from '@/components/InboxView';
 
 export default function InboxPage() {
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 transition-colors">
+    <div className="flex min-h-screen flex-col">
       <Navbar />
       <InboxView />
     </div>

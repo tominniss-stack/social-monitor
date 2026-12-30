@@ -73,6 +73,7 @@ for (const p of ['/', '/inbox', '/analytics', '/insights', '/settings', '/auth/d
 // ---------------------------------------------------------------- read APIs
 const health = await req('/api/health');
 check('GET /api/health', health.status === 200 && health.json?.success, health.text.slice(0, 120));
+check('simulator offered when ENABLE_SIMULATOR=true (admin)', health.json?.simulatorEnabled === true, `simulatorEnabled=${health.json?.simulatorEnabled}`);
 const analytics = await req('/api/analytics');
 check('GET /api/analytics', analytics.status === 200 && typeof analytics.json?.stats?.totalComments === 'number', `total=${analytics.json?.stats?.totalComments}`);
 for (const q of ['NEEDS_ATTENTION', 'HIGH_INTENT', 'COMPLAINTS', 'ANSWERED', 'SPAM']) {

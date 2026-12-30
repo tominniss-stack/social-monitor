@@ -6,17 +6,16 @@ import { parseBody, simulateSchema, internalError } from '@/lib/validation';
 import { requireMembership, authErrorResponse, accountWorkspaceWhere } from '@/lib/auth/workspace';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { writeAudit } from '@/lib/audit';
+import { isSimulatorEnabled } from '@/lib/simulator';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Simulator is only reachable when explicitly enabled or outside production.
- * It calls processCommentEvent() directly (never the signed webhook route), and
- * destructive scenarios are restricted to records it created itself (sim_* IDs).
+/*
+ * Simulator is only reachable when explicitly enabled or outside production
+ * (isSimulatorEnabled). It calls processCommentEvent() directly (never the signed
+ * webhook route), and destructive scenarios are restricted to records it created
+ * itself (sim_* IDs).
  */
-function isSimulatorEnabled(): boolean {
-  return process.env.ENABLE_SIMULATOR === 'true' || process.env.NODE_ENV !== 'production';
-}
 
 /**
  * Simulated events always target an account in the CALLER's workspace (M-7) and a
