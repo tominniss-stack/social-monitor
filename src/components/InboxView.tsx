@@ -144,6 +144,8 @@ export function InboxView() {
   );
 
   useEffect(() => {
+    // Fetch-on-change: the loading flag is set as the request starts, which is intended.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchComments();
   }, [fetchComments]);
 

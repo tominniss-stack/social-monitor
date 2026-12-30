@@ -101,7 +101,7 @@ export const fbPageBrandReply = {
         {
           field: 'feed',
           value: {
-            from: { id: FB_PAGE_ID, name: 'Aether AI' },
+            from: { id: FB_PAGE_ID, name: 'Acme Analytics' },
             post: {
               status_type: 'added_photos',
               is_published: true,
@@ -147,7 +147,7 @@ export const fbPageNonCommentItems = {
         {
           field: 'feed',
           value: {
-            from: { id: FB_PAGE_ID, name: 'Aether AI' },
+            from: { id: FB_PAGE_ID, name: 'Acme Analytics' },
             post_id: FB_POST_ID,
             created_time: FB_CREATED_TIME,
             item: 'status',

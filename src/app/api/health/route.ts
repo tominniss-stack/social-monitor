@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic';
 
 /**
  * Lightweight health snapshot for the Navbar pill and Inbox sidebar.
- * Auth-protected by middleware; any workspace member (VIEWER+) may read it.
+ * Auth-protected by the proxy; any workspace member (VIEWER+) may read it.
  */
 export async function GET() {
   try {

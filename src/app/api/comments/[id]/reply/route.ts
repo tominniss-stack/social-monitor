@@ -12,10 +12,10 @@ export const dynamic = 'force-dynamic';
 /** An identical reply to the same comment inside this window is treated as a retry, not a new reply (M-2). */
 const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 
-export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const { id } = params;
+    const { id } = await params;
     const parsed = await parseBody(req, replySchema);
     if (!parsed.ok) return parsed.response;
     const { message } = parsed.data; // already trimmed and length-checked

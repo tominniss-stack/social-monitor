@@ -48,7 +48,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const limited = checkRateLimit({ bucket: 'webhooks.simulate', key: user.email, limit: 20, windowMs: 60_000 });
+    const limited = await checkRateLimit({ bucket: 'webhooks.simulate', key: user.email, limit: 20, windowMs: 60_000 });
     if (limited) return limited;
     const parsed = await parseBody(req, simulateSchema);
     if (!parsed.ok) return parsed.response;

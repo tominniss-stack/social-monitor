@@ -1,7 +1,7 @@
 import Link from 'next/link';
 
 export const metadata = {
-  title: 'Access denied — Aether Intelligence',
+  title: 'Access denied',
 };
 
 export default function AccessDeniedPage() {

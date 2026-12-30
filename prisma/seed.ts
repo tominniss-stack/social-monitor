@@ -54,7 +54,7 @@ async function main() {
 
   // 1b. Default workspace + dev membership (D-17)
   const workspace = await prisma.workspace.create({
-    data: { name: 'Aether Agency', slug: 'default' },
+    data: { name: 'Demo Agency', slug: 'default' },
   });
   await prisma.membership.create({
     data: {
@@ -66,11 +66,11 @@ async function main() {
   console.log('✓ Default workspace + ADMIN membership seeded');
 
   // 2. Default Brand Voice Configuration
-  const brandVoice = await prisma.brandVoiceConfig.create({
+  await prisma.brandVoiceConfig.create({
     data: {
       id: 'default',
       workspaceId: workspace.id,
-      brandName: 'Aether AI',
+      brandName: 'Acme Analytics',
       toneGuidelines:
         'Professional yet conversational, authoritative, helpful, and empathetic. Always use UK English spelling (e.g. prioritised, categorised, analyse). Never make unverified pricing promises or commit to unreleased feature deadlines publicly. Direct commercial queries to the demo booking link.',
       prohibitedPhrases: [
@@ -79,13 +79,13 @@ async function main() {
         'cheapest in the industry',
         'no refunds under any circumstance',
       ],
-      signOffStyle: 'Best regards, the Aether Community Team',
+      signOffStyle: 'Best regards, the Acme Community Team',
       escalationRules:
         'Escalate immediately if user mentions legal proceedings, critical security vulnerabilities, GDPR data deletion demands, or billing discrepancies over £500.',
       // Demo-only links on the reserved .example TLD, so seeded drafts never point at a real domain.
-      bookingUrl: 'https://aetherai.example/book-demo',
-      supportEmail: 'support@aetherai.example',
-      docsUrl: 'https://docs.aetherai.example',
+      bookingUrl: 'https://acme.example/book-demo',
+      supportEmail: 'support@acme.example',
+      docsUrl: 'https://docs.acme.example',
     },
   });
   console.log('✓ Brand voice config seeded');
@@ -95,8 +95,8 @@ async function main() {
     data: {
       platform: Platform.FACEBOOK,
       externalAccountId: 'fb_page_1092837465',
-      name: 'Aether AI UK',
-      handle: '@AetherAI_UK',
+      name: 'Acme Analytics UK',
+      handle: '@AcmeAnalytics_UK',
       avatarUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
       isActive: true,
       lastSyncedAt: new Date(),
@@ -108,8 +108,8 @@ async function main() {
     data: {
       platform: Platform.INSTAGRAM,
       externalAccountId: 'ig_biz_9928374102',
-      name: 'Aether AI Official',
-      handle: '@aetherai.io',
+      name: 'Acme Analytics Official',
+      handle: '@acmeanalytics',
       avatarUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
       isActive: true,
       lastSyncedAt: new Date(),
@@ -139,7 +139,7 @@ async function main() {
       externalPostId: 'ig_ad_88302',
       effectiveStoryId: 'story_dark_99201',
       caption:
-        'Stop wasting 15+ hours a week triaging cross-channel customer comments. Aether AI unifies Meta engagement into one prioritised inbox with human-in-the-loop AI drafts. Book an exclusive demo today.',
+        'Stop wasting 15+ hours a week triaging cross-channel customer comments. Acme Analytics unifies Meta engagement into one prioritised inbox with human-in-the-loop AI drafts. Book an exclusive demo today.',
       permalink: 'https://instagram.com/p/DB002_ad',
       mediaType: 'VIDEO',
       mediaUrl: 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=600&auto=format&fit=crop&q=80',
@@ -154,7 +154,7 @@ async function main() {
       externalPostId: 'fb_post_77201',
       caption:
         'We just published our 2026 Social Intelligence Benchmark report: 73% of brand purchase intent comments go unanswered after 2 hours. Here is how leading EMEA brands are fixing their SLAs without burning out community teams.',
-      permalink: 'https://facebook.com/AetherAI/posts/77201',
+      permalink: 'https://facebook.com/AcmeAnalytics/posts/77201',
       mediaType: 'CAROUSEL_ALBUM',
       mediaUrl: 'https://images.unsplash.com/photo-1504868584819-f8e8b4b6d7e3?w=600&auto=format&fit=crop&q=80',
       isPaidAd: false,
@@ -169,7 +169,7 @@ async function main() {
       effectiveStoryId: 'fb_dark_story_55102',
       caption:
         'Attention CMOs & Community Directors: Cut your agency response overhead by 60% with sovereign on-premise LLM routing. Compliant with GDPR & Meta BUC rate limits.',
-      permalink: 'https://facebook.com/AetherAI/posts/77202_ad',
+      permalink: 'https://facebook.com/AcmeAnalytics/posts/77202_ad',
       mediaType: 'IMAGE',
       mediaUrl: 'https://images.unsplash.com/photo-1551836022-d5d88e9218df?w=600&auto=format&fit=crop&q=80',
       isPaidAd: true,
@@ -198,7 +198,7 @@ async function main() {
         aiReasoning: 'Explicit enterprise purchasing enquiry from a multi-brand marketing manager with 12 seats requested.',
         topicTags: ['pricing', 'enterprise', 'multi-brand', 'agency-licensing'],
         aiDraftReply:
-          'Hello Charlotte! Our enterprise tier offers custom workspace provisioning for multi-brand agencies with unlimited seats. I have sent details to our solution team—feel free to book a 15-minute briefing directly via https://aetherai.example/book-demo.',
+          'Hello Charlotte! Our enterprise tier offers custom workspace provisioning for multi-brand agencies with unlimited seats. I have sent details to our solution team—feel free to book a 15-minute briefing directly via https://acme.example/book-demo.',
       },
     },
     // 2. Urgent Complaint / Support on FB Post -> P1_CRITICAL, COMPLAINT_SUPPORT
@@ -240,7 +240,7 @@ async function main() {
         aiReasoning: 'Detailed compliance and architecture query regarding data sovereignty and on-premise model support for financial services.',
         topicTags: ['data-sovereignty', 'on-premise', 'llama-3', 'compliance'],
         aiDraftReply:
-          'Hello Oliver! Yes, Aether AI supports private VPC and on-premise deployments connecting to local OpenAI-compatible endpoints such as vLLM and Ollama, ensuring zero external data leakage for regulated industries. Would you like a copy of our architecture security whitepaper?',
+          'Hello Oliver! Yes, Acme Analytics supports private VPC and on-premise deployments connecting to local OpenAI-compatible endpoints such as vLLM and Ollama, ensuring zero external data leakage for regulated industries. Would you like a copy of our architecture security whitepaper?',
       },
     },
     // 4. Product Question on IG Organic Post -> P2_HIGH, PRODUCT_QUESTION
@@ -471,8 +471,8 @@ async function main() {
         postId: parentComment.postId,
         parentCommentId: parentComment.id,
         externalCommentId: 'comm_ig_006_reply_brand',
-        authorName: 'Aether AI Official',
-        authorUsername: 'aetherai.io',
+        authorName: 'Acme Analytics Official',
+        authorUsername: 'acmeanalytics',
         authorExternalId: 'ig_biz_9928374102',
         body: 'Hi Elena! Yes, we offer native webhooks and a pre-built Zapier app to push LEAD_ENQUIRY comments straight to HubSpot.',
         isFromBrand: true,

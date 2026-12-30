@@ -1,6 +1,6 @@
-# Centralised Community & Content Intelligence Dashboard (Aether Intelligence)
+# Comment Desk
 
-A production-grade internal web application for ingesting Facebook Page and Instagram Business comments (both organic and paid/dark ad posts) in real time via Meta Graph API Webhooks, triaging them using an LLM with Structured Outputs, drafting human-in-the-loop replies, synchronising bi-directional reply states, and clustering recurring customer questions into actionable content briefs.
+Comment Desk is a production-grade internal web application for ingesting Facebook Page and Instagram Business comments (both organic and paid/dark ad posts) in real time via Meta Graph API Webhooks, triaging them using an LLM with Structured Outputs, drafting human-in-the-loop replies, synchronising bi-directional reply states, and clustering recurring customer questions into actionable content briefs.
 
 Designed with a platform-agnostic relational schema ready for LinkedIn (Phase 2) and TikTok (Phase 3).
 
@@ -24,7 +24,7 @@ Designed with a platform-agnostic relational schema ready for LinkedIn (Phase 2)
 
 ## Tech Stack
 
-- **Framework**: Next.js 14 (App Router, TypeScript, Server Actions & Route Handlers)
+- **Framework**: Next.js 16 (App Router, Turbopack, TypeScript, Route Handlers) on React 19
 - **Styling**: Tailwind CSS, Lucide icons
 - **Database & ORM**: PostgreSQL with `pgvector` extension, managed via Prisma ORM
 - **AI / LLM Layer**: Vercel AI SDK (`ai` + `@ai-sdk/openai`), OpenAI `gpt-4o-mini` / `gpt-4o` with fallback deterministic classifiers
@@ -50,7 +50,7 @@ Configure your credentials in `.env`:
 - `META_WEBHOOK_VERIFY_TOKEN`: Verification token matching your Meta Webhook configuration
 - `META_SYSTEM_USER_ACCESS_TOKEN`: Non-expiring System User Access Token with required permissions
 - `OPENAI_API_KEY`: OpenAI API key (optional for local testing; deterministic fallbacks provided). `OPENAI_BASE_URL` points at any OpenAI-compatible endpoint; `OPENAI_TRIAGE_MODEL`, `OPENAI_REASONING_MODEL` and `OPENAI_EMBEDDING_MODEL` override the model IDs.
-- `AUTH_INTERNAL_SECRET`: **required in production**, at least 32 random characters (`openssl rand -hex 32`). Signs the identity headers middleware forwards to route handlers.
+- `AUTH_INTERNAL_SECRET`: **required in production**, at least 32 random characters (`openssl rand -hex 32`). Signs the identity headers the proxy (`src/proxy.ts`) forwards to route handlers.
 
 See `.env.example` for every variable with its default.
 
@@ -97,15 +97,15 @@ The application will be accessible at [http://localhost:3005](http://localhost:3
 
 ## Deployment
 
-The app runs anywhere Next.js 14 runs with a Postgres database that has `pgvector`. Three tested shapes:
+The app runs anywhere Next.js 16 runs (Node.js ≥ 20.9) with a Postgres database that has `pgvector`. Three tested shapes:
 
 | | Docker / Coolify | Vercel | Supabase (database) |
 |---|---|---|---|
-| Runtime | `node server.js` (standalone), non-root, `HEALTHCHECK` on `/api/healthz` | Serverless functions + Edge middleware | n/a: pair with Docker or Vercel |
+| Runtime | `node server.js` (standalone), non-root, `HEALTHCHECK` on `/api/healthz` | Serverless functions (the proxy runs on Node.js) | n/a: pair with Docker or Vercel |
 | Migrations | `npm run db:migrate` from CI or a workstation (the runtime image has no Prisma CLI) | Same, or in the build (see below) | Use the **direct** or **session** connection for migrations |
 | Queue | Inngest recommended; direct mode works (in-process) | Inngest strongly recommended (the Vercel integration sets both keys); direct mode uses `waitUntil` | n/a |
 | Reconcile cron | Any scheduler, every 15 min | `vercel.json` (daily on Hobby; `*/15` on Pro) | n/a |
-| Rate limits (in-app) | Per process | Per function instance (best effort; rely on Cloudflare WAF rules) | n/a |
+| Rate limits (in-app) | Shared via Postgres (`RateLimitWindow`) | Shared via Postgres, across instances | n/a |
 
 ### Docker / Coolify
 
@@ -118,10 +118,10 @@ docker run -p 3005:3005 --env-file .env.production social-monitor
 ### Vercel
 
 1. Import the repository; the framework preset is detected. `vercel.json` sets the build command and the reconcile cron.
-2. Set the environment variables from `.env.example` for Production (at minimum `DATABASE_URL`, `AUTH_INTERNAL_SECRET`, the auth provider settings, the Meta and OpenAI keys, `CRON_SECRET`). Middleware reads them at runtime on the Edge.
+2. Set the environment variables from `.env.example` for Production (at minimum `DATABASE_URL`, `AUTH_INTERNAL_SECRET`, the auth provider settings, the Meta and OpenAI keys, `CRON_SECRET`). They are read at runtime.
 3. Add the **Inngest** integration from the Vercel marketplace (sets `INNGEST_EVENT_KEY` / `INNGEST_SIGNING_KEY`) and sync the app URL `https://<domain>/api/inngest`.
 4. Apply migrations: run `npm run db:migrate` from your machine or CI, or set the Vercel build command to `npm run db:migrate && npm run build` (with `DIRECT_URL` available at build time).
-5. Cloudflare Access in front of a Vercel domain works with `AUTH_PROVIDER=cloudflare-access` (JWT verified in middleware). Do **not** use `AUTH_PROVIDER=none` on Vercel: a `*.vercel.app` URL is publicly reachable, so the origin cannot be locked down.
+5. Cloudflare Access in front of a Vercel domain works with `AUTH_PROVIDER=cloudflare-access` (JWT verified in the proxy). Do **not** use `AUTH_PROVIDER=none` on Vercel: a `*.vercel.app` URL is publicly reachable, so the origin cannot be locked down.
 
 `output: "standalone"` is ignored by Vercel. Long-running routes declare `maxDuration` (reconcile 300 s, Inngest 120 s, webhook 60 s); check your plan's function duration limit.
 
@@ -135,20 +135,43 @@ docker run -p 3005:3005 --env-file .env.production social-monitor
 
 ---
 
+## Testing
+
+| Command | What it checks |
+|---|---|
+| `npm run lint` | ESLint 9 flat config (`eslint.config.mjs`, `eslint-config-next`) |
+| `npx tsc --noEmit` | Types (run `npx next typegen` first on a fresh checkout) |
+| `npm run verify:webhooks` / `verify:pii` / `verify:logic` | Pure unit checks: webhook parsing, PII redaction, and the decision rules (reconcile safety, re-triage, follow-ups, classifier, links, signed headers, CSP) |
+| `bash e2e/run.sh` | End-to-end against the production build and a throwaway Postgres: startup refusal check, demo-mode suite (`AUTH_PROVIDER=none`), live-mode suite (real Cloudflare JWT verification; Meta Graph, OpenAI and the Access JWKS served by `e2e/mock-server.cjs`) |
+
+`e2e/run.sh` needs `npm run build` first and a `DATABASE_URL` it may reset, for example:
+```bash
+docker run -d --name cd-e2e-pg -p 5499:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=comment_desk_e2e pgvector/pgvector:pg16
+DATABASE_URL="postgresql://postgres:postgres@localhost:5499/comment_desk_e2e" E2E_PG_CONTAINER=cd-e2e-pg bash e2e/run.sh
+```
+(`E2E_PG_CONTAINER` is only needed when `psql` isn't installed.) CI runs all of this on every push, plus a Docker image build.
+
+---
+
 ## Authentication (Cloudflare Access)
 
-Identity is provided at the edge by **Cloudflare Access (Zero Trust)** and independently re-verified inside the app by `src/middleware.ts`, so a leaked origin or misconfigured bypass never becomes an open door. The provider is pluggable (`src/lib/auth/`) — swapping to Auth.js later is a single file plus an env var (see `plans/auth-wireframe.md`).
+Identity is provided at the edge by **Cloudflare Access (Zero Trust)** and independently re-verified inside the app by `src/proxy.ts` (Next.js 16's replacement for middleware, running on Node.js), so a leaked origin or misconfigured bypass never becomes an open door. The provider is pluggable (`src/lib/auth/`) — swapping to Auth.js later is a single file plus an env var (see `plans/auth-wireframe.md`).
 
 ### How it works
 
 1. Cloudflare Access enforces login for the dashboard hostname and injects a `Cf-Access-Jwt-Assertion` JWT (also set as the `CF_Authorization` cookie).
-2. `src/middleware.ts` runs on every request except static assets. Paths in `PUBLIC_PATHS` (`src/lib/auth/public-paths.ts`) pass through and self-verify with their own secret; everything else must present a JWT that validates against `https://<CF_ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs` with the correct issuer and `CF_ACCESS_AUD`.
+2. `src/proxy.ts` runs on every request except static assets. Paths in `PUBLIC_PATHS` (`src/lib/auth/public-paths.ts`) pass through and self-verify with their own secret; everything else must present a JWT that validates against `https://<CF_ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs` with the correct issuer and `CF_ACCESS_AUD`.
 3. Unauthenticated `/api/*` requests get `401 { error: "Unauthenticated" }`; unauthenticated pages redirect to `/auth/denied`.
-4. On success the middleware strips any client-supplied `x-user-*` headers and sets verified `x-user-email` / `x-user-name` / `x-user-groups`. Route handlers read these via `getCurrentUser()` / `requireUser()` in `src/lib/auth/session.ts`.
+4. On success the proxy strips any client-supplied `x-user-*` headers and sets verified `x-user-email` / `x-user-name` / `x-user-groups`. Route handlers read these via `getCurrentUser()` / `requireUser()` in `src/lib/auth/session.ts`.
 5. Client code uses `apiFetch()` (`src/lib/api-client.ts`) which reloads the page when an Access session has expired (opaque redirect / 401 / non-JSON response), at most once per 15 seconds; a second failure goes to `/auth/denied` instead of looping. A `403` never reloads: the user is signed in but lacks a membership or role, and the reason is shown in a notification.
-6. The forwarded identity headers are HMAC-signed with `AUTH_INTERNAL_SECRET` and re-verified in route handlers, so a request that somehow bypassed middleware cannot forge an identity.
+6. The forwarded identity headers are HMAC-signed with `AUTH_INTERNAL_SECRET`, together with a timestamp (`x-user-ts`), and re-verified in route handlers: a request that somehow bypassed the proxy cannot forge an identity, and a captured header set expires after 5 minutes.
+7. Dashboard pages sit in the `src/app/(app)` route group, whose server layout checks workspace membership. A signed-in user with no membership sees a "You don't have access yet" page naming their email, rather than an empty dashboard.
 
-In production the app refuses to boot if `AUTH_PROVIDER=dev`, if `AUTH_PROVIDER` is unknown, if `AUTH_PROVIDER=cloudflare-access` is set explicitly without `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD`, or if `AUTH_INTERNAL_SECRET` is missing or shorter than 32 characters.
+In production the app refuses to boot if `AUTH_PROVIDER=dev`, if `AUTH_PROVIDER` is unknown, if `AUTH_PROVIDER=cloudflare-access` is set explicitly without `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD`, or if `AUTH_INTERNAL_SECRET` is missing or shorter than 32 characters. These checks run at startup (`src/instrumentation.ts`): the process exits with a `[startup] FATAL` message instead of serving 500s. Missing Meta, cron or Inngest settings are logged as `[startup]` warnings.
+
+### Content-Security-Policy
+
+`src/proxy.ts` sets the CSP per request (`src/lib/csp.ts`). Pages get `script-src 'self' 'nonce-<random>' 'strict-dynamic'`: Next.js stamps the nonce on its own scripts and the root layout puts it on the inline theme script, so no inline script without the nonce can run. Styles still allow `'unsafe-inline'` (React `style` attributes can't carry a nonce). API responses get `default-src 'none'`. Nonces need a request, so every page renders on demand (`ƒ` in the build output); for an internal dashboard behind Access that costs nothing noticeable. The other security headers (HSTS, `X-Frame-Options`, …) stay in `next.config.mjs`.
 
 ### Edge-only mode (`AUTH_PROVIDER=none`)
 
@@ -190,7 +213,7 @@ To exercise the real Cloudflare provider locally, set `AUTH_PROVIDER=cloudflare-
 
 ### Workspaces & roles
 
-Authorisation is a `Membership` row joining the verified email to a `Workspace` with a role (`VIEWER` < `MANAGER` < `ADMIN`); there is no user/password table. `requireMembership(minRole)` (`src/lib/auth/workspace.ts`) gates every dashboard route and scopes data to the caller's workspace. The seed creates the `default` workspace (`Aether Agency`) with `DEV_USER_EMAIL` as `ADMIN`; in non-production the dev identity auto-resolves to that workspace even before seeding. Unknown emails receive `403 { error, code: "no_membership" }` and see a notice asking them to contact an admin; a role that is too low receives `code: "insufficient_role"`.
+Authorisation is a `Membership` row joining the verified email to a `Workspace` with a role (`VIEWER` < `MANAGER` < `ADMIN`); there is no user/password table. `requireMembership(minRole)` (`src/lib/auth/workspace.ts`) gates every dashboard route and scopes data to the caller's workspace. The seed creates the `default` workspace (`Demo Agency`, with the fictional client brand Acme Analytics) with `DEV_USER_EMAIL` as `ADMIN`; in non-production the dev identity auto-resolves to that workspace even before seeding. Unknown emails receive `403 { error, code: "no_membership" }` and see a notice asking them to contact an admin; a role that is too low receives `code: "insufficient_role"`.
 
 | Role | Allowed |
 |---|---|
@@ -204,7 +227,7 @@ Every mutating action writes an `AuditLog` row (`actorEmail`, `action`, `targetT
 
 ## Rate Limiting & Abuse Protection
 
-Per-IP / per-user rate limiting is handled at the edge with **Cloudflare WAF rate-limiting rules** (Security → WAF → Rate limiting rules) rather than in the app. Recommended starting rules for the LLM-backed and write-heavy endpoints:
+Per-IP rate limiting belongs at the edge with **Cloudflare WAF rate-limiting rules** (Security → WAF → Rate limiting rules). Recommended starting rules for the LLM-backed and write-heavy endpoints:
 
 | Path | Rule | Rationale |
 |---|---|---|
@@ -215,6 +238,8 @@ Per-IP / per-user rate limiting is handled at the edge with **Cloudflare WAF rat
 | `POST /api/comments/bulk` | 20 requests / minute / IP | Up to 50 Meta hide calls per request |
 
 Set the action to *Block* (or *Managed Challenge* for browser-facing paths) with a 1-minute period. Do **not** rate-limit `/api/webhooks/meta` below Meta's burst rate, and never apply a challenge to it.
+
+**In-app per-user limits** also apply to `insights.generate`, `comment.tone`, `comment.bulk` and `webhooks.simulate` (`src/lib/rate-limit.ts`). In production they are counted in Postgres (`RateLimitWindow`, one atomic upsert per request, old windows pruned automatically), so they hold across serverless instances and replicas. Set `RATE_LIMIT_STORE=memory` to keep counts in-process instead (the default outside production). If the database is unreachable a request falls back to the in-memory count rather than being blocked.
 
 ### Daily OpenAI spend guard
 
@@ -274,7 +299,7 @@ Instagram does not emit comment-deletion webhooks, so a comment deleted natively
 
 1. **Canary**: the same token can still read the Page / IG account itself. If not, the account is skipped.
 2. **Circuit breaker**: no more than `RECONCILE_MAX_MISSING_RATIO` (default `0.2`) of the account's checked comments came back missing in this run (applied once at least `RECONCILE_MIN_MISSING_FOR_RATIO`, default `5`, are missing). If tripped, nothing is marked or deleted and an error is logged.
-3. **Grace period**: the first sighting only sets `Comment.missingSinceAt`; the comment is deleted on a later run once it has been missing for `RECONCILE_DELETE_GRACE_MINUTES` (default `1440`, 24 hours). If it reappears, the marker is cleared.
+3. **Grace period**: the first sighting only sets `Comment.missingSinceAt`, which hides the comment from the inbox; it is deleted on a later run once it has been missing for `RECONCILE_DELETE_GRACE_MINUTES` (default `1440`, 24 hours). If it reappears, the marker is cleared and it shows again.
 
 Token, permission and rate-limit errors count as *unknown* and never lead to deletion.
 
@@ -282,7 +307,7 @@ Returns `{ checked, marked, deleted, restored, clustersScrubbed, errors, mockMod
 
 ### Auth
 
-`GET` or `POST` with `Authorization: Bearer ${CRON_SECRET}`. Requests are rejected with `401` when `CRON_SECRET` is unset (or still the placeholder) or does not match; the comparison is constant-time. The path is under `/api/cron/` so the app middleware bypasses Access — **add a Cloudflare Access Bypass policy for `/api/cron/*`**, or alternatively keep Access enforced and call it with an Access **service token** (`CF-Access-Client-Id` / `CF-Access-Client-Secret` headers) *in addition to* the bearer secret.
+`GET` or `POST` with `Authorization: Bearer ${CRON_SECRET}`. Requests are rejected with `401` when `CRON_SECRET` is unset (or still the placeholder) or does not match; the comparison is constant-time. The path is under `/api/cron/` so the proxy lets it through without an identity — **add a Cloudflare Access Bypass policy for `/api/cron/*`**, or alternatively keep Access enforced and call it with an Access **service token** (`CF-Access-Client-Id` / `CF-Access-Client-Secret` headers) *in addition to* the bearer secret.
 
 ### Schedule
 

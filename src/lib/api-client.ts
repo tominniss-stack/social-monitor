@@ -5,7 +5,7 @@ import { toast } from './toast';
  *
  * Session expiry: when the Cloudflare Access session expires, same-origin
  * fetches receive a redirect to the Access login page (opaque under
- * `redirect: 'manual'`), a 401 from middleware, or an HTML page. We reload so
+ * `redirect: 'manual'`), a 401 from the proxy, or an HTML page. We reload so
  * the edge can re-run the login flow, at most once per RELOAD_GUARD_MS; a
  * second failure inside that window goes to /auth/denied instead of looping.
  *
@@ -35,6 +35,8 @@ function reloadForReauth(reason: string): never {
       // storage unavailable (privacy mode) — fall through to a single reload
     }
     if (Date.now() - last < RELOAD_GUARD_MS) {
+      // A full page load is intended: it lets Cloudflare Access run its own login flow.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
       window.location.assign('/auth/denied');
     } else {
       try {

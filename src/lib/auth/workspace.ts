@@ -63,7 +63,7 @@ function isDevIdentity(user: AuthContext): boolean {
 async function resolveDefaultWorkspace(): Promise<Workspace> {
   return prisma.workspace.upsert({
     where: { slug: DEFAULT_WORKSPACE_SLUG },
-    create: { name: 'Aether Agency', slug: DEFAULT_WORKSPACE_SLUG },
+    create: { name: 'Default Workspace', slug: DEFAULT_WORKSPACE_SLUG },
     update: {},
   });
 }
@@ -76,7 +76,7 @@ async function resolveDefaultWorkspace(): Promise<Workspace> {
  * handlers convert these with `authErrorResponse()`.
  */
 export async function requireMembership(minRole: WorkspaceRole = WorkspaceRole.VIEWER): Promise<MembershipContext> {
-  const user = requireUser();
+  const user = await requireUser();
 
   const membership = await prisma.membership.findFirst({
     where: { email: { equals: user.email, mode: 'insensitive' } },

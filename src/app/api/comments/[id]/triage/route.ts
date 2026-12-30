@@ -7,10 +7,10 @@ import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
 
-export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const { id } = params;
+    const { id } = await params;
     const parsed = await parseBody(req, triageSchema);
     if (!parsed.ok) return parsed.response;
     const { status, priority, category } = parsed.data;

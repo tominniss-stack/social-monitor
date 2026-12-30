@@ -13,13 +13,13 @@ import { assertBudget, LlmBudgetExceededError } from '@/lib/llm-budget';
 
 export const dynamic = 'force-dynamic';
 
-export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const limited = checkRateLimit({ bucket: 'comment.tone', key: user.email, limit: 20, windowMs: 60_000 });
+    const limited = await checkRateLimit({ bucket: 'comment.tone', key: user.email, limit: 20, windowMs: 60_000 });
     if (limited) return limited;
 
-    const { id } = params;
+    const { id } = await params;
     const parsed = await parseBody(req, toneSchema);
     if (!parsed.ok) return parsed.response;
     const { tone } = parsed.data; // 'shorter' | 'empathetic' | 'cta'

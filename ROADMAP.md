@@ -1,25 +1,26 @@
-# Social Monitor — Roadmap
+# Comment Desk — Roadmap
 
-> Centralised community & comment intelligence dashboard (`tominniss-stack/social-monitor`).
+> Social comment inbox and insights for Facebook and Instagram (repo: `tominniss-stack/social-monitor`).
 
 ## Done
-- [x] **Phase 1 — Meta Community Intelligence**: Implemented Meta monitoring, comment/engagement collection, and core dashboard specification (`README.md`, `spec.md`, `antigravity_build_specification.md`).
-- [x] **Security Audit & Hardening (2026-12-29)**:
-  - Upgraded `next` from `14.2.23` → `14.2.35` (patching CVE-2025-29927 middleware bypass) and ran `npm audit fix` (resolving transitive `cross-spawn`).
-  - Added Edge↔Node HMAC-SHA256 signing (`x-user-sig`) for middleware-forwarded `x-user-*` headers so forged identity headers are rejected even if middleware were bypassed, and blocked `provider === 'dev'` in production.
-  - Made production auth fail closed in `src/lib/auth/index.ts` when Cloudflare Access env vars are missing unless `AUTH_PROVIDER=none` is explicitly set; updated `Dockerfile` with build-only auth placeholders.
-  - Fixed cross-tenant IDORs by scoping all `/api/comments/[id]/*` routes, `/api/insights`, `/api/insights/generate`, `clustering-agent.ts`, and `/api/webhooks/simulate` to the caller's workspace (added nullable `workspaceId` to `ContentCluster`).
-  - Stripped `PlatformAccount.accessToken` from `GET /api/comments` via a shared `SAFE_ACCOUNT_SELECT` and validated `?platform=` against the `Platform` enum.
-  - Added per-user sliding-window rate limiting (`src/lib/rate-limit.ts`) on `/api/insights/generate`, `/api/comments/[id]/tone`, `/api/comments/bulk`, and `/api/webhooks/simulate`, plus a separate interactive daily LLM cap (`LLM_INTERACTIVE_DAILY_LIMIT`) in `src/lib/llm-budget.ts`.
-  - Switched Meta `hub.verify_token` check to `crypto.timingSafeEqual`, hardened LLM triage/tone prompts with `system`/`prompt` separation and XML delimiters, and pinned GitHub Actions in `.github/workflows/ci.yml` to commit SHAs.
-  - Second-pass hardening: removed non-secret `CF_ACCESS_AUD` from `x-user-sig` HMAC fallback secrets, isolated `BrandVoiceConfig` per workspace across `brand-voice.ts`, `/api/settings`, and `comment-pipeline.ts`, workspace-scoped analytics metrics in `metrics.ts`, validated/URL-encoded external IDs in `meta-graph.ts`, and verified owning account on `verb === 'remove'` GDPR deletions.
-
-## In Progress
-- *(None currently — all audit fixes verified via `prisma generate`, `tsc --noEmit`, `lint`, `verify:webhooks`, `verify:pii`, and `next build`)*
+- [x] **Phase 1 — Meta Community Intelligence**: Meta monitoring, comment/engagement collection and the core dashboard (`README.md`, `spec.md`, `antigravity_build_specification.md`).
+- [x] **Security audit & hardening (2026-10 → 2026-12-29)**: Edge↔Node HMAC-signed identity headers, fail-closed production auth, workspace scoping (IDOR fixes), token stripping, per-user rate limits, timing-safe verify token, prompt hardening, pinned GitHub Actions.
+- [x] **Full audit + fixes (2026-12-29)** — see `plans/audit-2026-12-29.md`: safe reconcile (canary, circuit breaker, grace period, Batch API), idempotent webhook pipeline, reply de-duplication, `appsecret_proof`, Graph API v26.0, brand links in drafts, dedicated `AUTH_INTERNAL_SECRET`, 403 handling, Prisma migrations, Vercel/Supabase support, Docker healthcheck.
+- [x] **Rename to Comment Desk (2026-12-30)**: UI, titles, docs; demo data uses the fictional client "Acme Analytics".
+- [x] **Platform upgrade (2026-12-30)**:
+  - Next.js 14.2 → **16.5** (Turbopack, async request APIs) and React 18 → **19.3**; `middleware.ts` → `src/proxy.ts` (Node.js runtime).
+  - ESLint 8 `next lint` → ESLint 9 flat config; React hooks v7 rules (theme provider rewritten with `useSyncExternalStore`).
+  - **CSP nonces**: per-request `script-src 'nonce-…' 'strict-dynamic'`, no `'unsafe-inline'` scripts; API responses `default-src 'none'`.
+  - Signed identity headers now carry a timestamp (5-minute validity).
+  - Startup checks (`src/instrumentation.ts`) stop the server on broken auth config.
+  - Server-side workspace gate with a "no access" page.
+  - In-app rate limits shared across instances via Postgres (`RateLimitWindow`).
+  - Comments Meta reports missing are hidden during the deletion grace period.
+  - End-to-end suites moved into `e2e/` and run in CI against Postgres + pgvector; GitHub Actions on current majors (v7).
 
 ## What's Left
-- [ ] **Database Schema Push**: Run `npm run db:push` against the live Postgres database to apply the new nullable `ContentCluster.workspaceId` column and index.
-- [ ] **Major Framework Upgrade (Next.js 16 + React 19)**: Plan a dedicated upgrade from Next.js `14.2.35` to `16.5.3+` (and `inngest` once it ships `zod >= 4.6.6`) to clear the remaining upstream EOL Next 14 / transitive `npm audit` advisories.
-- [ ] **CSP Nonce Migration**: Replace `script-src 'self' 'unsafe-inline'` in `next.config.mjs` with per-request middleware nonces.
-- [ ] **Phase 2 — LinkedIn Integration**: Add LinkedIn page/post engagement ingestion and comment moderation queues per `antigravity_build_specification.md`.
-- [ ] **Phase 3 — TikTok Integration**: Add TikTok comment monitoring and unified cross-channel engagement trends.
+- [ ] **Inngest zod advisory**: `inngest@4.x` pins `zod@3.25` (GHSA "exhaust memory while validating oversized constrained collections", fixed in zod 4.6.6). Upgrade once Inngest moves to zod 4. Reachable only through Inngest's signed requests.
+- [ ] **Transitive moderate advisories** in Inngest's optional OpenTelemetry GCP detector chain (`gaxios → rimraf → glob/minimatch`); never handle user input. Clears with an upstream bump.
+- [ ] **Phase 2 — LinkedIn Integration**: Company Page comments via the Community Management API (needs LinkedIn approval): org social action notifications webhook, Comments API client, parser, inbox support (no "hide" on LinkedIn).
+- [ ] **Phase 3 — TikTok Integration**: TikTok comment monitoring and unified cross-channel engagement trends.
+- [ ] **Product**: SLA alerts (Slack/email when a P1 waits too long), comment assignment, saved replies.

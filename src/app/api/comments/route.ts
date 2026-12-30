@@ -59,6 +59,8 @@ export async function GET(req: NextRequest) {
     const where: Prisma.CommentWhereInput = {
       parentCommentId: null, // top-level threads
       post: postWhere,
+      // Meta reported it missing; it is deleted after the reconcile grace period unless it reappears.
+      missingSinceAt: null,
     };
 
     // Queue filter

@@ -16,6 +16,7 @@ import {
 import { WebhookSimulatorModal } from './WebhookSimulatorModal';
 import { useTheme } from './ThemeProvider';
 import { apiFetch } from '@/lib/api-client';
+import { APP_NAME, APP_TAGLINE } from '@/lib/app-config';
 
 type WebhookStatus = 'HEALTHY' | 'IDLE' | 'NO_TRAFFIC';
 
@@ -97,10 +98,10 @@ export function Navbar() {
               </div>
               <div className="flex flex-col">
                 <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-white">
-                  Aether Intelligence
+                  {APP_NAME}
                 </span>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium -mt-0.5">
-                  Meta Community & Content Engine (v1)
+                  {APP_TAGLINE}
                 </span>
               </div>
             </Link>

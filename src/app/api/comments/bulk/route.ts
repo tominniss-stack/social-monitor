@@ -17,7 +17,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: NextRequest) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const limited = checkRateLimit({ bucket: 'comment.bulk', key: user.email, limit: 10, windowMs: 60_000 });
+    const limited = await checkRateLimit({ bucket: 'comment.bulk', key: user.email, limit: 10, windowMs: 60_000 });
     if (limited) return limited;
     const parsed = await parseBody(req, bulkCommentsSchema);
     if (!parsed.ok) return parsed.response;

@@ -91,7 +91,7 @@ console.log('Facebook: brand self-reply (native app)');
     externalPostId: fx.FB_POST_ID,
     externalCommentId: fx.FB_REPLY_ID,
     parentCommentId: fx.FB_COMMENT_ID,
-    authorName: 'Aether AI',
+    authorName: 'Acme Analytics',
     authorExternalId: fx.FB_PAGE_ID,
     verb: 'add',
   });

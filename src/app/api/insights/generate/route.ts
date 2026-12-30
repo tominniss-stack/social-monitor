@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic';
 export async function POST() {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const limited = checkRateLimit({
+    const limited = await checkRateLimit({
       bucket: 'insights.generate',
       key: user.email,
       limit: 5,

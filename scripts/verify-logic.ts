@@ -24,6 +24,8 @@ import {
 import { runDeterministicTriage, phraseMatcher } from '../src/lib/ai/deterministic-triage';
 import { allowedLinksPrompt, brandCta } from '../src/lib/brand-links';
 import { toVerb } from '../src/lib/services/meta-webhook-parser';
+import { isFreshSignature, buildUserSigPayload } from '../src/lib/auth/header-sig';
+import { pageCsp, API_CSP } from '../src/lib/csp';
 
 let failures = 0;
 let passes = 0;
@@ -132,6 +134,20 @@ check('unhide is its own verb', toVerb('unhide') === 'unhide');
 check('hide is kept', toVerb('hide') === 'hide');
 check('"edit" alias maps to edited', toVerb('edit') === 'edited');
 check('unknown verb falls back to add', toVerb('block') === 'add');
+
+// ---------------------------------------------------------------------------
+console.log('Signed identity headers and CSP');
+const nowMs = Date.parse('2026-12-30T12:00:00Z');
+const sec = (offset: number) => String(Math.floor(nowMs / 1000) + offset);
+check('signature from 10s ago is fresh', isFreshSignature(sec(-10), nowMs));
+check('signature from 6 minutes ago is stale', !isFreshSignature(sec(-360), nowMs));
+check('signature far in the future is rejected', !isFreshSignature(sec(120), nowMs));
+check('missing or malformed timestamp is rejected', !isFreshSignature(null, nowMs) && !isFreshSignature('abc', nowMs) && !isFreshSignature('', nowMs));
+check('timestamp is part of the signed payload', buildUserSigPayload({ email: 'a@b.c', provider: 'none', ts: '1' }) !== buildUserSigPayload({ email: 'a@b.c', provider: 'none', ts: '2' }));
+const prodCsp = pageCsp('abc123', false);
+check("production page CSP: nonce + strict-dynamic, no unsafe-inline/unsafe-eval scripts", /script-src 'self' 'nonce-abc123' 'strict-dynamic';/.test(prodCsp) && !/script-src[^;]*unsafe/.test(prodCsp), prodCsp);
+check("dev page CSP allows unsafe-eval (React dev tooling)", pageCsp('x', true).includes("'unsafe-eval'"));
+check("API CSP allows nothing", API_CSP.startsWith("default-src 'none'"));
 
 // ---------------------------------------------------------------------------
 console.log('');

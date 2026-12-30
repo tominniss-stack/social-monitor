@@ -33,7 +33,7 @@ if (isProduction && !explicitProvider && !hasCfAccessConfig) {
 if (isProduction && process.env.NEXT_PHASE !== 'phase-production-build' && !getHeaderSigningSecret()) {
   throw new Error(
     `[auth] AUTH_INTERNAL_SECRET is required in production (at least ${MIN_SIGNING_SECRET_LENGTH} random characters; ` +
-      'generate with `openssl rand -hex 32`). It signs the identity headers middleware forwards to route handlers.'
+      'generate with `openssl rand -hex 32`). It signs the identity headers the proxy forwards to route handlers.'
   );
 }
 

@@ -261,3 +261,14 @@ model BrandVoiceConfig {
   docsUrl             String?
   updatedAt           DateTime @updatedAt
 }
+
+/// Fixed-window request counters for in-app rate limits, shared by every
+/// instance (serverless functions, replicas). Old windows are pruned lazily.
+model RateLimitWindow {
+  key         String
+  windowStart DateTime
+  count       Int      @default(0)
+
+  @@id([key, windowStart])
+  @@index([windowStart])
+}

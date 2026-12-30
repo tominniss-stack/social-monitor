@@ -8,10 +8,10 @@ import { writeAudit } from '@/lib/audit';
 
 export const dynamic = 'force-dynamic';
 
-export async function DELETE(req: NextRequest, { params }: { params: { id: string } }) {
+export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { user, workspace } = await requireMembership('MANAGER');
-    const { id } = params;
+    const { id } = await params;
 
     const comment = await prisma.comment.findFirst({
       where: { id, post: { account: accountWorkspaceWhere(workspace) } },
